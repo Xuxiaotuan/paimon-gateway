@@ -3,12 +3,17 @@ package com.company.paimon.gateway.sql;
 import com.company.paimon.gateway.policy.TablePolicy;
 import net.sf.jsqlparser.JSQLParserException;
 import net.sf.jsqlparser.expression.ExpressionVisitorAdapter;
+import net.sf.jsqlparser.expression.LongValue;
 import net.sf.jsqlparser.schema.Column;
+import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.Statement;
 import net.sf.jsqlparser.statement.Statements;
 import net.sf.jsqlparser.statement.DescribeStatement;
 import net.sf.jsqlparser.statement.ShowStatement;
 import net.sf.jsqlparser.statement.select.Select;
+import net.sf.jsqlparser.statement.select.FromItem;
+import net.sf.jsqlparser.statement.select.Join;
+import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.util.TablesNamesFinder;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 
@@ -23,6 +28,7 @@ public final class SqlAnalyzer {
 
     private static final String MULTIPLE_STATEMENTS = "Multiple SQL statements are not allowed";
     private static final String UNSUPPORTED_STATEMENT = "Only SELECT, SHOW, and DESCRIBE statements are allowed";
+    private static final long MAX_PREVIEW_LIMIT = 1000;
 
     private final PreviewSqlRewriter previewSqlRewriter;
 
@@ -53,6 +59,10 @@ public final class SqlAnalyzer {
         if (!isAllowedStatement(statement)) {
             return rejected(List.of(UNSUPPORTED_STATEMENT), List.of());
         }
+        List<String> selectReasons = selectReasons(statement, intent);
+        if (!selectReasons.isEmpty()) {
+            return rejected(selectReasons, List.of());
+        }
 
         List<String> referencedTables = List.copyOf(new TablesNamesFinder().getTables(statement));
         List<String> reasons = policyReasons(statement, intent, referencedTables, policies);
@@ -73,13 +83,42 @@ public final class SqlAnalyzer {
         return statement instanceof ShowStatement || statement instanceof DescribeStatement;
     }
 
+    private List<String> selectReasons(Statement statement, QueryIntent intent) {
+        if (!(statement instanceof Select select)) {
+            return List.of();
+        }
+        PlainSelect plainSelect = select.getPlainSelect();
+        if (plainSelect != null && ((plainSelect.getIntoTables() != null && !plainSelect.getIntoTables().isEmpty())
+                || plainSelect.getIntoTempTable() != null)) {
+            return List.of("SELECT INTO is not allowed");
+        }
+        if (select.getForClause() != null || (plainSelect != null
+                && (plainSelect.getForMode() != null || plainSelect.getForUpdateTable() != null
+                || plainSelect.isNoWait() || plainSelect.isSkipLocked()))) {
+            return List.of("SELECT locking clauses are not allowed");
+        }
+        if (intent != QueryIntent.PREVIEW) {
+            return List.of();
+        }
+        if (select.getLimit() != null && exceedsPreviewLimit(select.getLimit().getRowCount())) {
+            return List.of("Preview limit exceeds maximum of " + MAX_PREVIEW_LIMIT);
+        }
+        if (select.getFetch() != null && exceedsPreviewLimit(select.getFetch().getExpression())) {
+            return List.of("Preview limit exceeds maximum of " + MAX_PREVIEW_LIMIT);
+        }
+        return List.of();
+    }
+
+    private boolean exceedsPreviewLimit(net.sf.jsqlparser.expression.Expression limit) {
+        return !(limit instanceof LongValue longValue) || longValue.getValue() > MAX_PREVIEW_LIMIT;
+    }
+
     private List<String> policyReasons(
             Statement statement,
             QueryIntent intent,
             List<String> referencedTables,
             List<TablePolicy> policies) {
         List<String> reasons = new ArrayList<>();
-        Set<String> predicateColumns = predicateColumns(statement);
         for (String table : referencedTables) {
             TablePolicy policy = policies.stream()
                     .filter(candidate -> candidate.qualifiedTable().equalsIgnoreCase(table))
@@ -95,7 +134,7 @@ public final class SqlAnalyzer {
             }
             if (policy.requiresPartitionPredicate()) {
                 policy.partitionKeys().stream()
-                        .filter(key -> !predicateColumns.contains(key.toLowerCase(Locale.ROOT)))
+                        .filter(key -> !hasPartitionPredicate(statement, table, key))
                         .forEach(key -> reasons.add(
                                 "Table " + table + " requires a predicate on partition key " + key));
             }
@@ -103,19 +142,58 @@ public final class SqlAnalyzer {
         return reasons;
     }
 
-    private Set<String> predicateColumns(Statement statement) {
+    private boolean hasPartitionPredicate(Statement statement, String table, String partitionKey) {
         if (!(statement instanceof Select select) || select.getPlainSelect() == null
                 || select.getPlainSelect().getWhere() == null) {
-            return Set.of();
+            return false;
         }
-        Set<String> columns = new HashSet<>();
+        List<Table> sourceTables = sourceTables(select.getPlainSelect());
+        Table protectedTable = sourceTables.stream()
+                .filter(source -> source.getFullyQualifiedName().equalsIgnoreCase(table))
+                .findFirst()
+                .orElse(null);
+        if (protectedTable == null) {
+            return false;
+        }
+        Set<String> matchingQualifiers = new HashSet<>();
+        matchingQualifiers.add(protectedTable.getFullyQualifiedName().toLowerCase(Locale.ROOT));
+        matchingQualifiers.add(protectedTable.getName().toLowerCase(Locale.ROOT));
+        if (protectedTable.getAlias() != null) {
+            matchingQualifiers.add(protectedTable.getAlias().getName().toLowerCase(Locale.ROOT));
+        }
+        boolean[] hasMatchingPredicate = {false};
         select.getPlainSelect().getWhere().accept(new ExpressionVisitorAdapter() {
             @Override
             public void visit(Column column) {
-                columns.add(column.getColumnName().toLowerCase(Locale.ROOT));
+                if (!column.getColumnName().equalsIgnoreCase(partitionKey)) {
+                    return;
+                }
+                if (column.getTable() == null || column.getTable().getName() == null) {
+                    hasMatchingPredicate[0] |= sourceTables.size() == 1;
+                    return;
+                }
+                String qualifier = column.getTable().getFullyQualifiedName().toLowerCase(Locale.ROOT);
+                hasMatchingPredicate[0] |= matchingQualifiers.contains(qualifier);
             }
         });
-        return columns;
+        return hasMatchingPredicate[0];
+    }
+
+    private List<Table> sourceTables(PlainSelect plainSelect) {
+        List<Table> tables = new ArrayList<>();
+        addTable(plainSelect.getFromItem(), tables);
+        if (plainSelect.getJoins() != null) {
+            for (Join join : plainSelect.getJoins()) {
+                addTable(join.getRightItem(), tables);
+            }
+        }
+        return tables;
+    }
+
+    private void addTable(FromItem fromItem, List<Table> tables) {
+        if (fromItem instanceof Table table) {
+            tables.add(table);
+        }
     }
 
     private SqlAnalysis rejected(List<String> reasons, List<String> referencedTables) {

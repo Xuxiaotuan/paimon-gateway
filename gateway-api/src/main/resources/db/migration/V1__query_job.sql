@@ -9,6 +9,7 @@ CREATE TABLE query_job (
     cr_name VARCHAR(255),
     created_at TIMESTAMP WITH TIME ZONE NOT NULL,
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    CONSTRAINT ck_query_job_attempt_nonnegative CHECK (attempt >= 0),
     CONSTRAINT uq_query_job_query_id_attempt UNIQUE (query_id, attempt)
 );
 

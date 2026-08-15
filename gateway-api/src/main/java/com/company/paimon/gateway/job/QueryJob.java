@@ -29,4 +29,18 @@ public record QueryJob(
         Objects.requireNonNull(createdAt, "createdAt");
         Objects.requireNonNull(updatedAt, "updatedAt");
     }
+
+    public QueryJob withStatus(QueryStatus status, Instant updatedAt) {
+        return new QueryJob(
+                queryId,
+                attempt,
+                status,
+                intent,
+                requesterId,
+                tenantId,
+                policySnapshot,
+                crName,
+                createdAt,
+                updatedAt);
+    }
 }

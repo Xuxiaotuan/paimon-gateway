@@ -173,6 +173,20 @@ class SqlAnalyzerTest {
     }
 
     @Test
+    void rejectsProtectedTableSelfJoinWhenOnlyOneAliasHasPartitionPredicate() {
+        SqlAnalysis analysis = analyzer.analyze(
+                "SELECT o1.id FROM catalog.sales.orders o1 "
+                        + "JOIN catalog.sales.orders o2 ON o1.id = o2.parent_id "
+                        + "WHERE o1.dt = '2026-08-15'",
+                QueryIntent.PREVIEW,
+                List.of(new TablePolicy("catalog.sales.orders", true, true, true, List.of("dt"))));
+
+        assertThat(analysis.allowed()).isFalse();
+        assertThat(analysis.rejectionReasons())
+                .contains("Protected table self-joins are not allowed: catalog.sales.orders");
+    }
+
+    @Test
     void rejectsSelectInto() {
         SqlAnalysis analysis = analyzer.analyze(
                 "SELECT id INTO archive FROM catalog.sales.orders",
@@ -192,6 +206,28 @@ class SqlAnalyzerTest {
 
         assertThat(analysis.allowed()).isFalse();
         assertThat(analysis.rejectionReasons()).contains("SELECT locking clauses are not allowed");
+    }
+
+    @Test
+    void rejectsCteSelectForUpdate() {
+        SqlAnalysis analysis = analyzer.analyze(
+                "WITH locked AS (SELECT id FROM catalog.sales.orders FOR UPDATE) SELECT id FROM locked",
+                QueryIntent.PREVIEW,
+                List.of(policy("catalog.sales.orders")));
+
+        assertThat(analysis.allowed()).isFalse();
+        assertThat(analysis.rejectionReasons()).contains("SELECT locking clauses are not allowed");
+    }
+
+    @Test
+    void rejectsCteSelectInto() {
+        SqlAnalysis analysis = analyzer.analyze(
+                "WITH copied AS (SELECT id INTO archive FROM catalog.sales.orders) SELECT id FROM copied",
+                QueryIntent.PREVIEW,
+                List.of(policy("catalog.sales.orders")));
+
+        assertThat(analysis.allowed()).isFalse();
+        assertThat(analysis.rejectionReasons()).contains("SELECT INTO is not allowed");
     }
 
     @Test

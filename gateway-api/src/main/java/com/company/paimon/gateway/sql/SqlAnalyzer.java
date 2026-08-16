@@ -13,9 +13,11 @@ import net.sf.jsqlparser.statement.ShowStatement;
 import net.sf.jsqlparser.statement.select.Select;
 import net.sf.jsqlparser.statement.select.FromItem;
 import net.sf.jsqlparser.statement.select.Join;
+import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.util.TablesNamesFinder;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
+import net.sf.jsqlparser.statement.select.SetOperationList;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -87,15 +89,9 @@ public final class SqlAnalyzer {
         if (!(statement instanceof Select select)) {
             return List.of();
         }
-        PlainSelect plainSelect = select.getPlainSelect();
-        if (plainSelect != null && ((plainSelect.getIntoTables() != null && !plainSelect.getIntoTables().isEmpty())
-                || plainSelect.getIntoTempTable() != null)) {
-            return List.of("SELECT INTO is not allowed");
-        }
-        if (select.getForClause() != null || (plainSelect != null
-                && (plainSelect.getForMode() != null || plainSelect.getForUpdateTable() != null
-                || plainSelect.isNoWait() || plainSelect.isSkipLocked()))) {
-            return List.of("SELECT locking clauses are not allowed");
+        String unsafeReason = unsafeSelectReason(select);
+        if (unsafeReason != null) {
+            return List.of(unsafeReason);
         }
         if (intent != QueryIntent.PREVIEW) {
             return List.of();
@@ -107,6 +103,63 @@ public final class SqlAnalyzer {
             return List.of("Preview limit exceeds maximum of " + MAX_PREVIEW_LIMIT);
         }
         return List.of();
+    }
+
+    private String unsafeSelectReason(Select select) {
+        if (select instanceof PlainSelect plainSelect) {
+            if ((plainSelect.getIntoTables() != null && !plainSelect.getIntoTables().isEmpty())
+                    || plainSelect.getIntoTempTable() != null) {
+                return "SELECT INTO is not allowed";
+            }
+            if (select.getForClause() != null || plainSelect.getForMode() != null
+                    || plainSelect.getForUpdateTable() != null || plainSelect.isNoWait() || plainSelect.isSkipLocked()) {
+                return "SELECT locking clauses are not allowed";
+            }
+            String fromItemReason = unsafeFromItemReason(plainSelect.getFromItem());
+            if (fromItemReason != null) {
+                return fromItemReason;
+            }
+            if (plainSelect.getJoins() != null) {
+                for (Join join : plainSelect.getJoins()) {
+                    String joinReason = unsafeFromItemReason(join.getRightItem());
+                    if (joinReason != null) {
+                        return joinReason;
+                    }
+                }
+            }
+        }
+        if (select instanceof ParenthesedSelect parenthesedSelect && parenthesedSelect.getSelect() != null) {
+            String nestedReason = unsafeSelectReason(parenthesedSelect.getSelect());
+            if (nestedReason != null) {
+                return nestedReason;
+            }
+        }
+        if (select instanceof SetOperationList setOperationList && setOperationList.getSelects() != null) {
+            for (Select nestedSelect : setOperationList.getSelects()) {
+                String nestedReason = unsafeSelectReason(nestedSelect);
+                if (nestedReason != null) {
+                    return nestedReason;
+                }
+            }
+        }
+        if (select.getWithItemsList() != null) {
+            for (Object withItem : select.getWithItemsList()) {
+                if (withItem instanceof ParenthesedSelect parenthesedSelect && parenthesedSelect.getSelect() != null) {
+                    String nestedReason = unsafeSelectReason(parenthesedSelect.getSelect());
+                    if (nestedReason != null) {
+                        return nestedReason;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private String unsafeFromItemReason(FromItem fromItem) {
+        if (fromItem instanceof ParenthesedSelect parenthesedSelect && parenthesedSelect.getSelect() != null) {
+            return unsafeSelectReason(parenthesedSelect.getSelect());
+        }
+        return null;
     }
 
     private boolean exceedsPreviewLimit(net.sf.jsqlparser.expression.Expression limit) {
@@ -133,6 +186,10 @@ public final class SqlAnalyzer {
                 continue;
             }
             if (policy.requiresPartitionPredicate()) {
+                if (hasProtectedSelfJoin(statement, table)) {
+                    reasons.add("Protected table self-joins are not allowed: " + table);
+                    continue;
+                }
                 policy.partitionKeys().stream()
                         .filter(key -> !hasPartitionPredicate(statement, table, key))
                         .forEach(key -> reasons.add(
@@ -140,6 +197,16 @@ public final class SqlAnalyzer {
             }
         }
         return reasons;
+    }
+
+    private boolean hasProtectedSelfJoin(Statement statement, String table) {
+        if (!(statement instanceof PlainSelect plainSelect)) {
+            return false;
+        }
+        return sourceTables(plainSelect).stream()
+                .filter(source -> source.getFullyQualifiedName().equalsIgnoreCase(table))
+                .limit(2)
+                .count() == 2;
     }
 
     private boolean hasPartitionPredicate(Statement statement, String table, String partitionKey) {

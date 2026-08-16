@@ -11,9 +11,20 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobTransition
 
     private final Map<QueryJobIdentity, QueryJob> jobs = new HashMap<>();
     private final Map<QueryJobEventIdentity, QueryJobTransitionResult> events = new HashMap<>();
+    private final Map<QueryJobIdempotencyIdentity, QueryJobIdentity> idempotencyKeys = new HashMap<>();
 
     public synchronized void save(QueryJob job) {
         jobs.put(QueryJobIdentity.from(job), job);
+    }
+
+    public synchronized QueryJob findByIdempotencyKey(String tenantId, String idempotencyKey) {
+        QueryJobIdentity identity = idempotencyKeys.get(new QueryJobIdempotencyIdentity(tenantId, idempotencyKey));
+        return identity == null ? null : jobs.get(identity);
+    }
+
+    public synchronized void save(QueryJob job, String idempotencyKey) {
+        save(job);
+        idempotencyKeys.put(new QueryJobIdempotencyIdentity(job.tenantId(), idempotencyKey), QueryJobIdentity.from(job));
     }
 
     public synchronized QueryJob find(UUID queryId, int attempt) {
@@ -68,5 +79,8 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobTransition
         private static QueryJobEventIdentity from(QueryJobTransition transition) {
             return new QueryJobEventIdentity(transition.queryId(), transition.attempt(), transition.eventId());
         }
+    }
+
+    private record QueryJobIdempotencyIdentity(String tenantId, String idempotencyKey) {
     }
 }

@@ -1,0 +1,27 @@
+package com.company.paimon.gateway.job;
+
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.Map;
+import java.util.Objects;
+
+@RestController
+@RequestMapping("/internal/query-events")
+public final class RunnerCallbackController {
+
+    private final QuerySubmissionService submissions;
+
+    public RunnerCallbackController(QuerySubmissionService submissions) {
+        this.submissions = Objects.requireNonNull(submissions, "submissions");
+    }
+
+    @PostMapping
+    public ResponseEntity<Map<String, Boolean>> apply(@RequestBody QueryCallback callback) {
+        QueryJobTransitionResult result = submissions.applyCallback(callback);
+        return ResponseEntity.ok(Map.of("applied", result.applied()));
+    }
+}

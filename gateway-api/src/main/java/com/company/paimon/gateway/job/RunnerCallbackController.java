@@ -1,6 +1,7 @@
 package com.company.paimon.gateway.job;
 
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -21,7 +22,11 @@ public final class RunnerCallbackController {
 
     @PostMapping
     public ResponseEntity<Map<String, Boolean>> apply(@RequestBody QueryCallback callback) {
-        QueryJobTransitionResult result = submissions.applyCallback(callback);
-        return ResponseEntity.ok(Map.of("applied", result.applied()));
+        try {
+            QueryJobTransitionResult result = submissions.applyCallback(callback);
+            return ResponseEntity.ok(Map.of("applied", result.applied()));
+        } catch (SecurityException exception) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
     }
 }

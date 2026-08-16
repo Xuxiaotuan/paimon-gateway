@@ -1,0 +1,181 @@
+package com.company.paimon.gateway.job;
+
+import com.company.paimon.gateway.result.ResultPathFactory;
+import com.jayway.jsonpath.JsonPath;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@WebMvcTest({QueryController.class, RunnerCallbackController.class})
+@Import(QueryControllerMvcTest.TestConfig.class)
+class QueryControllerMvcTest {
+
+    @Autowired
+    private MockMvc mvc;
+
+    @Autowired
+    private TestRequestContextResolver contexts;
+
+    @Autowired
+    private RecordingFlinkJobGateway flink;
+
+    @BeforeEach
+    void setTrustedContext() {
+        contexts.set(new TrustedRequestContext("trusted-tenant", "trusted-requester"));
+        flink.clear();
+    }
+
+    @Test
+    void postQueryReturnsAcceptedQueryIdAndUsesTrustedTenantPath() throws Exception {
+        MvcResult result = submit("request-key-path", "{\"tenantId\":\"client-tenant\",\"requesterId\":\"client-requester\",\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\"}")
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.queryId").isNotEmpty())
+                .andReturn();
+
+        String queryId = JsonPath.read(result.getResponse().getContentAsString(), "$.queryId");
+        assertThat(flink.submissions).hasSize(1);
+        FlinkSubmission submission = flink.submissions.get(0);
+        assertThat(submission.queryId()).isEqualTo(UUID.fromString(queryId));
+        assertThat(submission.resultPath()).isEqualTo("queries/trusted-tenant/" + queryId + "/0/");
+        assertThat(submission.requesterId()).isEqualTo("trusted-requester");
+    }
+
+    @Test
+    void missingTrustedContextIsDeniedWithoutCreatingJob() throws Exception {
+        contexts.set(null);
+
+        submit("request-key-missing-context", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\"}")
+                .andExpect(status().isForbidden());
+
+        assertThat(flink.submissions).isEmpty();
+    }
+
+    @Test
+    void duplicateCallbackReturnsAppliedFalse() throws Exception {
+        String queryId = queryId(submit("request-key-duplicate-callback", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\"}").andReturn());
+        FlinkSubmission submission = flink.submissions.get(0);
+        postCallback(queryId, UUID.randomUUID(), "RUNNING", submission.jobToken()).andExpect(status().isOk());
+        UUID finishedEvent = UUID.randomUUID();
+
+        postCallback(queryId, finishedEvent, "FINISHED", submission.jobToken())
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.applied").value(true));
+        postCallback(queryId, finishedEvent, "FINISHED", submission.jobToken())
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.applied").value(false));
+    }
+
+    @Test
+    void missingCallbackTokenIsRejected() throws Exception {
+        String queryId = queryId(submit("request-key-missing-token", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\"}").andReturn());
+
+        mvc.perform(post("/internal/query-events")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"queryId\":\"" + queryId + "\",\"attempt\":0,\"eventId\":\"" + UUID.randomUUID() + "\",\"status\":\"RUNNING\"}"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void invalidCallbackTokenIsRejected() throws Exception {
+        String queryId = queryId(submit("request-key-invalid-token", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\"}").andReturn());
+
+        postCallback(queryId, UUID.randomUUID(), "RUNNING", "invalid-token")
+                .andExpect(status().isUnauthorized());
+    }
+
+    private org.springframework.test.web.servlet.ResultActions submit(String idempotencyKey, String body) throws Exception {
+        return mvc.perform(post("/api/queries")
+                .header("Idempotency-Key", idempotencyKey)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body));
+    }
+
+    private org.springframework.test.web.servlet.ResultActions postCallback(
+            String queryId, UUID eventId, String status, String jobToken) throws Exception {
+        return mvc.perform(post("/internal/query-events")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"queryId\":\"" + queryId + "\",\"attempt\":0,\"eventId\":\"" + eventId
+                        + "\",\"status\":\"" + status + "\",\"jobToken\":\"" + jobToken + "\"}"));
+    }
+
+    private String queryId(MvcResult result) throws Exception {
+        assertThat(result.getResponse().getStatus()).isEqualTo(202);
+        return JsonPath.read(result.getResponse().getContentAsString(), "$.queryId");
+    }
+
+    @TestConfiguration
+    static class TestConfig {
+
+        @Bean
+        @Primary
+        TestRequestContextResolver trustedRequestContextResolver() {
+            return new TestRequestContextResolver();
+        }
+
+        @Bean
+        RecordingFlinkJobGateway recordingFlinkJobGateway() {
+            return new RecordingFlinkJobGateway();
+        }
+
+        @Bean
+        @Primary
+        QuerySubmissionService querySubmissionService(RecordingFlinkJobGateway flinkJobGateway) {
+            return new QuerySubmissionService(
+                    new InMemoryQueryJobTransitionStore(),
+                    flinkJobGateway,
+                    new ResultPathFactory(),
+                    new JobTokenService("mvc-test-secret"),
+                    Clock.fixed(Instant.parse("2026-08-16T02:00:00Z"), ZoneOffset.UTC));
+        }
+    }
+
+    static final class TestRequestContextResolver implements TrustedRequestContextResolver {
+        private TrustedRequestContext context;
+
+        void set(TrustedRequestContext context) {
+            this.context = context;
+        }
+
+        @Override
+        public Optional<TrustedRequestContext> resolve() {
+            return Optional.ofNullable(context);
+        }
+    }
+
+    static final class RecordingFlinkJobGateway implements FlinkJobGateway {
+        private final List<FlinkSubmission> submissions = new ArrayList<>();
+
+        @Override
+        public void submit(QueryJob job, String resultPath, String jobToken) {
+            submissions.add(new FlinkSubmission(job.queryId(), resultPath, job.requesterId(), jobToken));
+        }
+
+        void clear() {
+            submissions.clear();
+        }
+    }
+
+    private record FlinkSubmission(UUID queryId, String resultPath, String requesterId, String jobToken) {
+    }
+}

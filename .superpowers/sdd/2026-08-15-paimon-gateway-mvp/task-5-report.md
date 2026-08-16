@@ -43,3 +43,31 @@ JAVA_HOME=$(/usr/libexec/java_home -v 17) mvn -f gateway-api/pom.xml test ...
 - The project currently has only an in-memory store. The gateway call is sequenced after in-memory save and transition, but a durable database transaction/after-commit hook is not available to exercise here. A production persistence adapter must preserve this ordering with an actual transaction boundary.
 - The default Spring service uses a local-development signing secret and a no-op `FlinkJobGateway`; deployment must inject a protected signing secret and real gateway implementation.
 - The pre-existing untracked `gateway-api/target/` directory was not staged or committed.
+
+## Review fix round 1: trusted submission identity and HTTP coverage
+
+### Root cause
+
+- `QueryController` accepted `tenantId` and `requesterId` from request JSON and passed them directly to `QuerySubmission`. The values could therefore control the persisted job identity and result path.
+- Invalid callback tokens raised `SecurityException` without an HTTP mapping, so callers did not receive an explicit authentication rejection.
+
+### Changes
+
+- Added `TrustedRequestContext` and `TrustedRequestContextResolver`. The default resolver returns no context, so requests are denied before job creation until an authentication integration supplies a trusted identity.
+- `POST /api/queries` now accepts only query intent and policy snapshot in its body. It resolves tenant/requester identity server-side before creating the submission.
+- `POST /internal/query-events` now returns `401 Unauthorized` for an invalid Job Token. A missing token is rejected by request binding with `400 Bad Request`.
+- Added MockMvc coverage with a real Task 5 service and recording gateway: `202` plus `queryId`, ignored spoofed JSON identity and the derived `queries/trusted-tenant/{queryId}/0/` path, default-deny missing context, idempotent duplicate callback, and missing/invalid token rejection.
+
+### RED/GREEN evidence
+
+1. RED: added `QueryControllerMvcTest` before the trusted-context production types. It failed at test compilation because `TrustedRequestContext` and `TrustedRequestContextResolver` did not exist.
+2. GREEN: `mvn -f gateway-api/pom.xml test -Dtest=QueryControllerMvcTest` passed 5 tests with 0 failures/errors.
+3. Final JDK 17 checks:
+
+   ```sh
+   mvn -f gateway-api/pom.xml test -Dtest=QuerySubmissionServiceTest,QueryControllerMvcTest
+   mvn -f gateway-api/pom.xml test
+   git diff --check
+   ```
+
+   The Task 5 focused suite passed 8 tests with 0 failures/errors. The module suite passed 40 tests with 0 failures/errors. The existing uncommitted WireMock dependency and metadata files were preserved and not included in this Task 5 fix commit.

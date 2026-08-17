@@ -1,8 +1,8 @@
 package com.company.paimon.gateway.metadata;
 
 import com.company.paimon.gateway.policy.TablePolicy;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -11,23 +11,31 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 public final class MetadataService {
 
     private final GravitinoClient gravitinoClient;
     private final TenantPolicyResolver policyResolver;
-    private final Map<CacheKey, List<?>> filteredCache = new ConcurrentHashMap<>();
+    private final MetadataCache filteredCache;
 
     @Autowired
-    public MetadataService(GravitinoClient gravitinoClient, ObjectProvider<TenantPolicyResolver> policyResolverProvider) {
-        this(gravitinoClient, policyResolverProvider.getIfAvailable(() -> tenantId -> List.of()));
+    public MetadataService(
+            GravitinoClient gravitinoClient,
+            TenantPolicyResolver policyResolver,
+            @Value("${metadata.cache.max-size:256}") int cacheMaxSize,
+            @Value("${metadata.cache.ttl:PT5M}") java.time.Duration cacheTtl) {
+        this(gravitinoClient, policyResolver, new MetadataCache(cacheMaxSize, cacheTtl, java.time.Clock.systemUTC()));
     }
 
     MetadataService(GravitinoClient gravitinoClient, TenantPolicyResolver policyResolver) {
+        this(gravitinoClient, policyResolver, new MetadataCache(256, java.time.Duration.ofMinutes(5), java.time.Clock.systemUTC()));
+    }
+
+    MetadataService(GravitinoClient gravitinoClient, TenantPolicyResolver policyResolver, MetadataCache filteredCache) {
         this.gravitinoClient = Objects.requireNonNull(gravitinoClient, "gravitinoClient");
         this.policyResolver = Objects.requireNonNull(policyResolver, "policyResolver");
+        this.filteredCache = Objects.requireNonNull(filteredCache, "filteredCache");
     }
 
     public List<Catalog> catalogs(String tenantId) {
@@ -68,7 +76,7 @@ public final class MetadataService {
 
     @SuppressWarnings("unchecked")
     private <T> List<T> cached(CacheKey cacheKey, java.util.function.Supplier<List<T>> loader) {
-        return (List<T>) filteredCache.computeIfAbsent(cacheKey, ignored -> List.copyOf(loader.get()));
+        return filteredCache.getOrLoad(cacheKey, () -> List.copyOf(loader.get()));
     }
 
     private PolicyScope scopeFor(String tenantId) {

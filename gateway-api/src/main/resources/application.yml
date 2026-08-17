@@ -3,3 +3,9 @@ management:
     web:
       exposure:
         include: health,info
+
+metadata:
+  cache:
+    max-size: 256
+    ttl: 5m
+  tenant-policies: {}

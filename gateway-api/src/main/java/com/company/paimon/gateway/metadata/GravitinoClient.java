@@ -30,9 +30,7 @@ public final class GravitinoClient {
 
     List<String> listCatalogs() {
         JsonNode response = restClient.get()
-                .uri(uriBuilder -> uriBuilder.pathSegment("api", "metalakes", metalake, "catalogs")
-                        .queryParam("details", true)
-                        .build())
+                .uri(uriBuilder -> uriBuilder.pathSegment("api", "metalakes", metalake, "catalogs").build())
                 .retrieve()
                 .body(JsonNode.class);
         return names(response, "catalogs");

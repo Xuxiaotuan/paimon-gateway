@@ -8,6 +8,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
@@ -47,7 +51,7 @@ class MetadataServiceTest {
                 .containsExactly("orders");
         assertThat(service.catalogs("tenant-without-policy")).isEmpty();
 
-        gravitino.verify(1, getRequestedFor(urlPathEqualTo("/api/metalakes/main/catalogs")));
+        gravitino.verify(1, getRequestedFor(urlEqualTo("/api/metalakes/main/catalogs")));
         gravitino.verify(1, getRequestedFor(urlEqualTo("/api/metalakes/main/catalogs/sales/schemas")));
         gravitino.verify(1, getRequestedFor(urlEqualTo("/api/metalakes/main/catalogs/sales/schemas/reporting/tables")));
     }
@@ -61,6 +65,37 @@ class MetadataServiceTest {
 
         assertThat(responseBody).isEqualTo("[{\"name\":\"sales\"}]");
         assertThat(responseBody).doesNotContain("properties", "password", "secret-value", "restricted");
+    }
+
+    @Test
+    void evictsOldestEntryWhenCacheReachesMaximumSize() {
+        stubCatalogs();
+        MetadataService service = new MetadataService(
+                new GravitinoClient(gravitino.baseUrl(), "main"),
+                tenantId -> List.of(policy("sales.reporting.orders")),
+                new MetadataCache(1, Duration.ofMinutes(1), Clock.fixed(Instant.EPOCH, ZoneOffset.UTC)));
+
+        service.catalogs("tenant-a");
+        service.catalogs("tenant-b");
+        service.catalogs("tenant-a");
+
+        gravitino.verify(3, getRequestedFor(urlEqualTo("/api/metalakes/main/catalogs")));
+    }
+
+    @Test
+    void reloadsExpiredEntries() {
+        stubCatalogs();
+        MutableClock clock = new MutableClock(Instant.EPOCH);
+        MetadataService service = new MetadataService(
+                new GravitinoClient(gravitino.baseUrl(), "main"),
+                tenantId -> List.of(policy("sales.reporting.orders")),
+                new MetadataCache(1, Duration.ofSeconds(1), clock));
+
+        service.catalogs("tenant-a");
+        clock.advance(Duration.ofSeconds(2));
+        service.catalogs("tenant-a");
+
+        gravitino.verify(2, getRequestedFor(urlEqualTo("/api/metalakes/main/catalogs")));
     }
 
     private MetadataService serviceFor(String tenantId, List<TablePolicy> policies) {
@@ -107,5 +142,32 @@ class MetadataServiceTest {
                                   {"namespace":["main","sales","reporting"],"name":"payments"}
                                 ]}
                                 """)));
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant instant;
+
+        private MutableClock(Instant instant) {
+            this.instant = instant;
+        }
+
+        private void advance(Duration duration) {
+            instant = instant.plus(duration);
+        }
+
+        @Override
+        public ZoneOffset getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(java.time.ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return instant;
+        }
     }
 }

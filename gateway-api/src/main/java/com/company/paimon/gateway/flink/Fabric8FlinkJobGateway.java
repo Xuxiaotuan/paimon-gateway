@@ -20,6 +20,13 @@ public final class Fabric8FlinkJobGateway implements FlinkJobGateway {
             .withPlural("flinksessionjobs")
             .withNamespaced(true)
             .build();
+    private static final ResourceDefinitionContext FLINK_APPLICATION_JOB = new ResourceDefinitionContext.Builder()
+            .withGroup("flink.apache.org")
+            .withVersion("v1beta1")
+            .withKind("FlinkDeployment")
+            .withPlural("flinkdeployments")
+            .withNamespaced(true)
+            .build();
     private static final String MANAGED_BY_LABEL = "app.kubernetes.io/managed-by";
     private static final String QUERY_ID_LABEL = "gateway/query-id";
     private static final String ATTEMPT_LABEL = "gateway/attempt";
@@ -39,16 +46,17 @@ public final class Fabric8FlinkJobGateway implements FlinkJobGateway {
         Objects.requireNonNull(job, "job");
         requireText(resultPath, "resultPath");
         requireText(jobToken, "jobToken");
-        client.genericKubernetesResources(FLINK_SESSION_JOB)
+        boolean export = "EXPORT".equals(job.intent());
+        client.genericKubernetesResources(export ? FLINK_APPLICATION_JOB : FLINK_SESSION_JOB)
                 .inNamespace(namespace)
-                .resource(sessionJob(job, gatewayBaseUri, jobToken))
+                .resource(export ? applicationJob(job, gatewayBaseUri, jobToken) : sessionJob(job, gatewayBaseUri, jobToken))
                 .create();
     }
 
     @Override
     public void cancel(QueryJob job) {
         Objects.requireNonNull(job, "job");
-        client.genericKubernetesResources(FLINK_SESSION_JOB)
+        client.genericKubernetesResources("EXPORT".equals(job.intent()) ? FLINK_APPLICATION_JOB : FLINK_SESSION_JOB)
                 .inNamespace(namespace)
                 .withName(crName(job))
                 .delete();
@@ -79,6 +87,37 @@ public final class Fabric8FlinkJobGateway implements FlinkJobGateway {
                         "upgradeMode", "stateless")));
         return resource;
     }
+
+    static GenericKubernetesResource applicationJob(QueryJob job, URI gatewayBaseUri, String jobToken) {
+        Objects.requireNonNull(job, "job");
+        if (!"EXPORT".equals(job.intent())) {
+            throw new IllegalArgumentException("Application jobs are reserved for EXPORT");
+        }
+        Objects.requireNonNull(gatewayBaseUri, "gatewayBaseUri");
+        requireText(jobToken, "jobToken");
+        GenericKubernetesResource resource = new GenericKubernetesResource();
+        resource.setApiVersion("flink.apache.org/v1beta1");
+        resource.setKind("FlinkDeployment");
+        resource.setMetadata(new ObjectMetaBuilder()
+                .withName(crName(job))
+                .withLabels(Map.of(
+                        MANAGED_BY_LABEL, "paimon-gateway",
+                        QUERY_ID_LABEL, job.queryId().toString(),
+                        ATTEMPT_LABEL, String.valueOf(job.attempt())))
+                .build());
+        resource.setAdditionalProperty("spec", Map.of(
+                "image", "your-registry/flink-paimon-query:1.0.0",
+                "flinkVersion", "v1_19",
+                "job", Map.of(
+                        "jarURI", "local:///opt/flink/lib/paimon-query-runner.jar",
+                        "entryClass", "com.company.paimon.runner.QueryRunner",
+                        "args", List.of(
+                                "--descriptor-url=" + descriptorUri(job, gatewayBaseUri),
+                                "--job-token=" + jobToken),
+                        "upgradeMode", "stateless")));
+        return resource;
+    }
+
 
     private static URI descriptorUri(QueryJob job, URI gatewayBaseUri) {
         return gatewayBaseUri.resolve("/internal/query-jobs/" + job.queryId()

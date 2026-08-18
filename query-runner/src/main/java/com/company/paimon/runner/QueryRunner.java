@@ -41,15 +41,18 @@ public final class QueryRunner {
         TaskDescriptorClient client = new TaskDescriptorClient(HttpClient.newHttpClient(), json);
         TaskDescriptorClient.TaskDescriptor descriptor = client.fetch(descriptorUrl, jobToken);
         try {
-            if (!"PREVIEW".equals(descriptor.intent())) {
-                throw new IllegalArgumentException("Only PREVIEW descriptors are supported");
-            }
             TableEnvironment tableEnvironment = TableEnvironment.create(EnvironmentSettings.inBatchMode());
             registerCatalog(tableEnvironment, descriptor.catalog(), client.loadCatalogProperties(descriptor));
             tableEnvironment.useCatalog(descriptor.catalog());
             tableEnvironment.useDatabase(descriptor.schema());
             TableResult result = tableEnvironment.executeSql(descriptor.sql());
-            new PreviewResultWriter(json).write(result, outputFile(descriptor.resultPath()), descriptor.maxRows());
+            if ("PREVIEW".equals(descriptor.intent())) {
+                new PreviewResultWriter(json).write(result, outputFile(descriptor.resultPath()), descriptor.maxRows());
+            } else if ("EXPORT".equals(descriptor.intent())) {
+                new ExportResultWriter().write(result, outputDirectory(descriptor.resultPath()), "CSV");
+            } else {
+                throw new IllegalArgumentException("Unsupported descriptor intent: " + descriptor.intent());
+            }
             client.callback(descriptor, "FINISHED");
         } catch (Exception failure) {
             try {
@@ -62,9 +65,12 @@ public final class QueryRunner {
     }
 
     private static Path outputFile(String resultPath) {
+        return outputDirectory(resultPath).resolve("data.json");
+    }
+
+    private static Path outputDirectory(String resultPath) {
         URI uri = URI.create(resultPath);
-        Path directory = uri.getScheme() == null ? Path.of(resultPath) : Path.of(uri);
-        return directory.resolve("data.json");
+        return uri.getScheme() == null ? Path.of(resultPath) : Path.of(uri);
     }
 
     private static void registerCatalog(TableEnvironment tableEnvironment, String catalog, Map<String, String> properties) {

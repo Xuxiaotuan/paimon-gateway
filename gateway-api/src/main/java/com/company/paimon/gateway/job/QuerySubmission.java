@@ -7,7 +7,10 @@ public record QuerySubmission(
         String requesterId,
         String intent,
         String policySnapshot,
-        String idempotencyKey) {
+        String idempotencyKey,
+        String catalog,
+        String schema,
+        String sql) {
 
     public QuerySubmission {
         requireText(tenantId, "tenantId");
@@ -15,6 +18,9 @@ public record QuerySubmission(
         requireText(intent, "intent");
         Objects.requireNonNull(policySnapshot, "policySnapshot");
         requireText(idempotencyKey, "idempotencyKey");
+        requireText(catalog, "catalog");
+        requireText(schema, "schema");
+        requireText(sql, "sql");
     }
 
     private static void requireText(String value, String name) {

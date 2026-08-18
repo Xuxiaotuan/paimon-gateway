@@ -1,6 +1,7 @@
 package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.result.ResultPathFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.time.Clock;
@@ -20,10 +21,16 @@ public final class QuerySubmissionService {
     private final ResultPathFactory resultPaths;
     private final JobTokenService jobTokens;
     private final Clock clock;
+    private final RuntimeDescriptorSettings runtimeDescriptorSettings;
 
     public QuerySubmissionService() {
+        this(RuntimeDescriptorSettings.defaults());
+    }
+
+    @Autowired
+    public QuerySubmissionService(RuntimeDescriptorSettings runtimeDescriptorSettings) {
         this(new InMemoryQueryJobTransitionStore(), (job, resultPath, jobToken) -> { }, new ResultPathFactory(),
-                new JobTokenService("local-development-job-token-secret"), Clock.systemUTC());
+                new JobTokenService("local-development-job-token-secret"), Clock.systemUTC(), runtimeDescriptorSettings);
     }
 
     public QuerySubmissionService(
@@ -32,12 +39,23 @@ public final class QuerySubmissionService {
             ResultPathFactory resultPaths,
             JobTokenService jobTokens,
             Clock clock) {
+        this(store, flinkJobGateway, resultPaths, jobTokens, clock, RuntimeDescriptorSettings.defaults());
+    }
+
+    public QuerySubmissionService(
+            InMemoryQueryJobTransitionStore store,
+            FlinkJobGateway flinkJobGateway,
+            ResultPathFactory resultPaths,
+            JobTokenService jobTokens,
+            Clock clock,
+            RuntimeDescriptorSettings runtimeDescriptorSettings) {
         this.store = Objects.requireNonNull(store, "store");
         this.transitions = new QueryJobTransitionService(store, new QueryJobStateMachine(), clock);
         this.flinkJobGateway = Objects.requireNonNull(flinkJobGateway, "flinkJobGateway");
         this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
         this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
     }
 
     public synchronized QueryJob submit(QuerySubmission submission) {
@@ -50,7 +68,7 @@ public final class QuerySubmissionService {
         Instant now = clock.instant();
         QueryJob analyzing = new QueryJob(
                 UUID.randomUUID(), 0, ANALYZING, submission.intent(), submission.requesterId(), submission.tenantId(),
-                submission.policySnapshot(), null, now, now);
+                submission.policySnapshot(), submission.catalog(), submission.schema(), submission.sql(), null, now, now);
         store.save(analyzing, submission.idempotencyKey());
         QueryJob submitted = transitions.transition(new QueryJobTransition(
                 analyzing.queryId(), analyzing.attempt(), UUID.randomUUID(), ANALYZING, SUBMITTED)).job();
@@ -73,5 +91,23 @@ public final class QuerySubmissionService {
 
     public String jobToken(QueryJob job) {
         return jobTokens.issue(Objects.requireNonNull(job, "job"));
+    }
+
+    public RuntimeDescriptor runtimeDescriptor(UUID queryId, int attempt, String jobToken) {
+        QueryJob job = store.find(Objects.requireNonNull(queryId, "queryId"), attempt);
+        if (!jobTokens.verifies(job, Objects.requireNonNull(jobToken, "jobToken"))) {
+            throw new SecurityException("Invalid job token");
+        }
+        return new RuntimeDescriptor(
+                job.queryId(),
+                job.attempt(),
+                job.sql(),
+                job.catalog(),
+                job.schema(),
+                runtimeDescriptorSettings.gravitinoUrl(),
+                resultPaths.resultPath(job.tenantId(), job.queryId(), job.attempt()),
+                runtimeDescriptorSettings.maxRows(),
+                runtimeDescriptorSettings.callbackUrl(),
+                jobTokens.issue(job));
     }
 }

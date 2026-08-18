@@ -23,11 +23,12 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@WebMvcTest({QueryController.class, RunnerCallbackController.class})
+@WebMvcTest({QueryController.class, RunnerCallbackController.class, RuntimeDescriptorController.class})
 @Import(QueryControllerMvcTest.TestConfig.class)
 class QueryControllerMvcTest {
 
@@ -48,7 +49,7 @@ class QueryControllerMvcTest {
 
     @Test
     void postQueryReturnsAcceptedQueryIdAndUsesTrustedTenantPath() throws Exception {
-        MvcResult result = submit("request-key-path", "{\"tenantId\":\"client-tenant\",\"requesterId\":\"client-requester\",\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\"}")
+        MvcResult result = submit("request-key-path", "{\"tenantId\":\"client-tenant\",\"requesterId\":\"client-requester\",\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\",\"catalog\":\"sales\",\"schema\":\"reporting\",\"sql\":\"SELECT order_id FROM orders LIMIT 10\"}")
                 .andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.queryId").isNotEmpty())
                 .andReturn();
@@ -73,7 +74,7 @@ class QueryControllerMvcTest {
 
     @Test
     void duplicateCallbackReturnsAppliedFalse() throws Exception {
-        String queryId = queryId(submit("request-key-duplicate-callback", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\"}").andReturn());
+        String queryId = queryId(submit("request-key-duplicate-callback", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\",\"catalog\":\"sales\",\"schema\":\"reporting\",\"sql\":\"SELECT order_id FROM orders LIMIT 10\"}").andReturn());
         FlinkSubmission submission = flink.submissions.get(0);
         postCallback(queryId, UUID.randomUUID(), "RUNNING", submission.jobToken()).andExpect(status().isOk());
         UUID finishedEvent = UUID.randomUUID();
@@ -88,7 +89,7 @@ class QueryControllerMvcTest {
 
     @Test
     void missingCallbackTokenIsRejected() throws Exception {
-        String queryId = queryId(submit("request-key-missing-token", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\"}").andReturn());
+        String queryId = queryId(submit("request-key-missing-token", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\",\"catalog\":\"sales\",\"schema\":\"reporting\",\"sql\":\"SELECT order_id FROM orders LIMIT 10\"}").andReturn());
 
         mvc.perform(post("/internal/query-events")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -98,9 +99,34 @@ class QueryControllerMvcTest {
 
     @Test
     void invalidCallbackTokenIsRejected() throws Exception {
-        String queryId = queryId(submit("request-key-invalid-token", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\"}").andReturn());
+        String queryId = queryId(submit("request-key-invalid-token", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\",\"catalog\":\"sales\",\"schema\":\"reporting\",\"sql\":\"SELECT order_id FROM orders LIMIT 10\"}").andReturn());
 
         postCallback(queryId, UUID.randomUUID(), "RUNNING", "invalid-token")
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void runtimeDescriptorRequiresAValidJobTokenAndDoesNotExposeCatalogProperties() throws Exception {
+        String queryId = queryId(submit("request-key-runtime", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\",\"catalog\":\"sales\",\"schema\":\"reporting\",\"sql\":\"SELECT order_id FROM orders LIMIT 10\"}").andReturn());
+        String jobToken = flink.submissions.get(0).jobToken();
+
+        mvc.perform(get("/internal/query-jobs/{queryId}/attempts/{attempt}/runtime-descriptor", queryId, 0)
+                        .header("X-Job-Token", jobToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.queryId").value(queryId))
+                .andExpect(jsonPath("$.attempt").value(0))
+                .andExpect(jsonPath("$.sql").value("SELECT order_id FROM orders LIMIT 10"))
+                .andExpect(jsonPath("$.catalog").value("sales"))
+                .andExpect(jsonPath("$.schema").value("reporting"))
+                .andExpect(jsonPath("$.gravitinoUrl").value("http://localhost:8090"))
+                .andExpect(jsonPath("$.resultPath").value("queries/trusted-tenant/" + queryId + "/0/"))
+                .andExpect(jsonPath("$.maxRows").value(100))
+                .andExpect(jsonPath("$.callbackUrl").value("http://localhost:8080/internal/query-events"))
+                .andExpect(jsonPath("$.jobToken").value(jobToken))
+                .andExpect(jsonPath("$.catalogProperties").doesNotExist());
+
+        mvc.perform(get("/internal/query-jobs/{queryId}/attempts/{attempt}/runtime-descriptor", queryId, 0)
+                        .header("X-Job-Token", "invalid-token"))
                 .andExpect(status().isUnauthorized());
     }
 

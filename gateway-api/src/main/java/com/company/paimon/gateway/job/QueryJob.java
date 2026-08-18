@@ -12,6 +12,9 @@ public record QueryJob(
         String requesterId,
         String tenantId,
         String policySnapshot,
+        String catalog,
+        String schema,
+        String sql,
         String crName,
         Instant createdAt,
         Instant updatedAt) {
@@ -26,6 +29,9 @@ public record QueryJob(
         Objects.requireNonNull(requesterId, "requesterId");
         Objects.requireNonNull(tenantId, "tenantId");
         Objects.requireNonNull(policySnapshot, "policySnapshot");
+        requireText(catalog, "catalog");
+        requireText(schema, "schema");
+        requireText(sql, "sql");
         Objects.requireNonNull(createdAt, "createdAt");
         Objects.requireNonNull(updatedAt, "updatedAt");
     }
@@ -39,8 +45,17 @@ public record QueryJob(
                 requesterId,
                 tenantId,
                 policySnapshot,
+                catalog,
+                schema,
+                sql,
                 crName,
                 createdAt,
                 updatedAt);
+    }
+
+    private static void requireText(String value, String name) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(name + " must not be blank");
+        }
     }
 }

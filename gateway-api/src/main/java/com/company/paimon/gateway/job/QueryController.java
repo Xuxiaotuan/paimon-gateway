@@ -32,10 +32,11 @@ public final class QueryController {
         TrustedRequestContext context = contexts.resolve()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.FORBIDDEN, "Trusted request context is required"));
         QueryJob job = submissions.submit(new QuerySubmission(
-                context.tenantId(), context.requesterId(), request.intent(), request.policySnapshot(), idempotencyKey));
+                context.tenantId(), context.requesterId(), request.intent(), request.policySnapshot(), idempotencyKey,
+                request.catalog(), request.schema(), request.sql()));
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of("queryId", job.queryId()));
     }
 
-    public record SubmitQueryRequest(String intent, String policySnapshot) {
+    public record SubmitQueryRequest(String intent, String policySnapshot, String catalog, String schema, String sql) {
     }
 }

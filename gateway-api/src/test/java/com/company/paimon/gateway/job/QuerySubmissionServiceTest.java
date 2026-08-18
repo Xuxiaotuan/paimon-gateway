@@ -26,7 +26,7 @@ class QuerySubmissionServiceTest {
 
     @Test
     void acceptedPreviewCreatesAnalyzingThenSubmittedJob() {
-        QueryJob job = service.submit(new QuerySubmission("tenant-a", "requester-a", "PREVIEW", "{}", "key-1"));
+        QueryJob job = service.submit(submission("key-1"));
 
         assertThat(job.status()).isEqualTo(QueryStatus.SUBMITTED);
         assertThat(job.policySnapshot()).isEqualTo("{}");
@@ -37,7 +37,7 @@ class QuerySubmissionServiceTest {
 
     @Test
     void sameIdempotencyKeyReturnsExistingJob() {
-        QuerySubmission submission = new QuerySubmission("tenant-a", "requester-a", "PREVIEW", "{}", "key-1");
+        QuerySubmission submission = submission("key-1");
 
         QueryJob first = service.submit(submission);
         QueryJob duplicate = service.submit(submission);
@@ -48,7 +48,7 @@ class QuerySubmissionServiceTest {
 
     @Test
     void duplicateFinishedCallbackDoesNotCreateSecondResult() {
-        QueryJob submitted = service.submit(new QuerySubmission("tenant-a", "requester-a", "PREVIEW", "{}", "key-1"));
+        QueryJob submitted = service.submit(submission("key-1"));
         service.applyCallback(new QueryCallback(
                 submitted.queryId(),
                 submitted.attempt(),
@@ -71,6 +71,39 @@ class QuerySubmissionServiceTest {
         assertThat(store.find(submitted.queryId(), submitted.attempt()).status()).isEqualTo(FINISHED);
     }
 
+    @Test
+    void validJobTokenReturnsOnlyTheServerIssuedRuntimeDescriptor() {
+        QueryJob submitted = service.submit(new QuerySubmission(
+                "tenant-a", "requester-a", "PREVIEW", "{}", "key-runtime", "sales", "reporting",
+                "SELECT order_id FROM orders LIMIT 10"));
+
+        RuntimeDescriptor descriptor = service.runtimeDescriptor(
+                submitted.queryId(), submitted.attempt(), service.jobToken(submitted));
+
+        assertThat(descriptor.queryId()).isEqualTo(submitted.queryId());
+        assertThat(descriptor.attempt()).isZero();
+        assertThat(descriptor.sql()).isEqualTo("SELECT order_id FROM orders LIMIT 10");
+        assertThat(descriptor.catalog()).isEqualTo("sales");
+        assertThat(descriptor.schema()).isEqualTo("reporting");
+        assertThat(descriptor.gravitinoUrl()).isEqualTo("http://localhost:8090");
+        assertThat(descriptor.resultPath()).isEqualTo("queries/tenant-a/" + submitted.queryId() + "/0/");
+        assertThat(descriptor.maxRows()).isEqualTo(100);
+        assertThat(descriptor.callbackUrl()).isEqualTo("http://localhost:8080/internal/query-events");
+        assertThat(descriptor.jobToken()).isEqualTo(service.jobToken(submitted));
+    }
+
+    @Test
+    void invalidJobTokenCannotReadRuntimeDescriptor() {
+        QueryJob submitted = service.submit(new QuerySubmission(
+                "tenant-a", "requester-a", "PREVIEW", "{}", "key-invalid-runtime", "sales", "reporting",
+                "SELECT order_id FROM orders LIMIT 10"));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                service.runtimeDescriptor(submitted.queryId(), submitted.attempt(), "invalid-token"))
+                .isInstanceOf(SecurityException.class)
+                .hasMessage("Invalid job token");
+    }
+
     private static final class RecordingFlinkJobGateway implements FlinkJobGateway {
         private final List<FlinkSubmission> submissions = new ArrayList<>();
 
@@ -81,5 +114,11 @@ class QuerySubmissionServiceTest {
     }
 
     private record FlinkSubmission(java.util.UUID queryId, int attempt, String resultPath) {
+    }
+
+    private static QuerySubmission submission(String idempotencyKey) {
+        return new QuerySubmission(
+                "tenant-a", "requester-a", "PREVIEW", "{}", idempotencyKey, "sales", "reporting",
+                "SELECT order_id FROM orders LIMIT 10");
     }
 }

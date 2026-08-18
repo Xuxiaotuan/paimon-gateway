@@ -83,6 +83,9 @@ class QueryJobTransitionServiceTest {
                 "requester",
                 "tenant",
                 "{}",
+                "sales",
+                "reporting",
+                "SELECT order_id FROM orders LIMIT 10",
                 null,
                 createdAt,
                 createdAt);

@@ -10,7 +10,8 @@ public record QuerySubmission(
         String idempotencyKey,
         String catalog,
         String schema,
-        String sql) {
+        String sql,
+        String exportFormat) {
 
     public QuerySubmission {
         requireText(tenantId, "tenantId");
@@ -21,11 +22,26 @@ public record QuerySubmission(
         requireText(catalog, "catalog");
         requireText(schema, "schema");
         requireText(sql, "sql");
+        exportFormat = normalizeExportFormat(exportFormat);
+    }
+
+    public QuerySubmission(
+            String tenantId, String requesterId, String intent, String policySnapshot, String idempotencyKey,
+            String catalog, String schema, String sql) {
+        this(tenantId, requesterId, intent, policySnapshot, idempotencyKey, catalog, schema, sql, "CSV");
     }
 
     private static void requireText(String value, String name) {
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException(name + " must not be blank");
         }
+    }
+
+    private static String normalizeExportFormat(String value) {
+        String normalized = value == null || value.isBlank() ? "CSV" : value.toUpperCase(java.util.Locale.ROOT);
+        if (!normalized.equals("CSV") && !normalized.equals("PARQUET")) {
+            throw new IllegalArgumentException("exportFormat must be CSV or PARQUET");
+        }
+        return normalized;
     }
 }

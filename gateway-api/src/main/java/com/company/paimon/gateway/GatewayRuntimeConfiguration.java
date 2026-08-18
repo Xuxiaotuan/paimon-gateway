@@ -1,0 +1,108 @@
+package com.company.paimon.gateway;
+
+import com.company.paimon.gateway.flink.Fabric8FlinkJobGateway;
+import com.company.paimon.gateway.flink.FlinkJobGateway;
+import com.company.paimon.gateway.job.InMemoryQueryJobTransitionStore;
+import com.company.paimon.gateway.job.JobTokenService;
+import com.company.paimon.gateway.job.QuerySubmissionService;
+import com.company.paimon.gateway.job.QueryCleanupService;
+import com.company.paimon.gateway.job.QueryLifecycleService;
+import com.company.paimon.gateway.job.RuntimeDescriptorSettings;
+import com.company.paimon.gateway.result.ResultPathFactory;
+import com.company.paimon.gateway.result.JdbcQueryResultRepository;
+import com.company.paimon.gateway.result.QueryResultRepository;
+import com.company.paimon.gateway.result.ResultAccessService;
+import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientBuilder;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+import java.net.URI;
+import java.time.Clock;
+import java.time.Duration;
+
+@Configuration
+public class GatewayRuntimeConfiguration {
+
+    @Bean
+    @ConditionalOnMissingBean
+    KubernetesClient kubernetesClient() {
+        return new KubernetesClientBuilder().build();
+    }
+
+    @Bean
+    ResultPathFactory resultPathFactory(@Value("${result-storage.base-uri:file:///results/}") URI baseUri) {
+        return new ResultPathFactory(baseUri);
+    }
+
+    @Bean
+    FlinkJobGateway flinkJobGateway(
+            KubernetesClient client,
+            @Value("${flink.namespace:paimon-gateway}") String namespace,
+            @Value("${gateway.base-url:http://localhost:8080}") URI gatewayBaseUri,
+            ResultPathFactory resultPaths,
+            @Value("${result-storage.claim-name:paimon-query-results}") String resultClaimName) {
+        return new Fabric8FlinkJobGateway(
+                client, namespace, gatewayBaseUri, resultPaths.baseUri(), resultClaimName);
+    }
+
+    @Bean
+    InMemoryQueryJobTransitionStore queryJobTransitionStore() {
+        return new InMemoryQueryJobTransitionStore();
+    }
+
+    @Bean
+    Clock gatewayClock() {
+        return Clock.systemUTC();
+    }
+
+    @Bean
+    JobTokenService jobTokenService(
+            @Value("${gateway.job-token-secret:local-development-job-token-secret}") String secret) {
+        return new JobTokenService(secret);
+    }
+
+    @Bean
+    QueryResultRepository queryResultRepository(JdbcTemplate jdbcTemplate) {
+        return new JdbcQueryResultRepository(jdbcTemplate);
+    }
+
+    @Bean
+    ResultAccessService resultAccessService(
+            ResultPathFactory resultPaths,
+            QueryResultRepository results,
+            Clock clock,
+            @Value("${result-access.lifetime:5m}") Duration lifetime,
+            @Value("${result-access.signing-secret:local-development-result-signing-secret}") String signingSecret,
+            @Value("${result-access.download-base-uri:http://localhost:8080/api/query-results/download}") URI downloadBaseUri) {
+        return new ResultAccessService(resultPaths, results, clock, lifetime, signingSecret, downloadBaseUri);
+    }
+
+    @Bean
+    QuerySubmissionService querySubmissionService(
+            InMemoryQueryJobTransitionStore store,
+            FlinkJobGateway flink,
+            ResultPathFactory resultPaths,
+            JobTokenService jobTokens,
+            Clock clock,
+            RuntimeDescriptorSettings descriptorSettings,
+            ResultAccessService resultAccess) {
+        return new QuerySubmissionService(
+                store, flink, resultPaths, jobTokens, clock, descriptorSettings, resultAccess);
+    }
+
+    @Bean
+    QueryCleanupService queryCleanupService(
+            ResultPathFactory resultPaths, ResultAccessService resultAccess, FlinkJobGateway flink) {
+        return new QueryCleanupService(resultPaths, resultAccess, flink);
+    }
+
+    @Bean
+    QueryLifecycleService queryLifecycleService(
+            QuerySubmissionService submissions, QueryCleanupService cleanup, ResultAccessService resultAccess) {
+        return new QueryLifecycleService(submissions, cleanup, resultAccess);
+    }
+}

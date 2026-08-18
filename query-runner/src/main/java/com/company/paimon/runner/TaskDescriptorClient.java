@@ -46,20 +46,47 @@ public final class TaskDescriptorClient {
 
     public void callback(TaskDescriptor descriptor, String status) throws IOException, InterruptedException {
         Objects.requireNonNull(descriptor, "descriptor");
+        callback(descriptor.callbackUrl(), descriptor.queryId(), descriptor.attempt(), descriptor.jobToken(), status, null, null);
+    }
+
+    public void callback(TaskDescriptor descriptor, String status, URI resultPath, String resultFormat)
+            throws IOException, InterruptedException {
+        Objects.requireNonNull(descriptor, "descriptor");
+        callback(descriptor.callbackUrl(), descriptor.queryId(), descriptor.attempt(), descriptor.jobToken(), status,
+                Objects.requireNonNull(resultPath, "resultPath"), requireText(resultFormat, "resultFormat"));
+    }
+
+    public void callback(
+            URI callbackUrl, UUID queryId, int attempt, String jobToken, String status)
+            throws IOException, InterruptedException {
         if (!"FINISHED".equals(status) && !"FAILED".equals(status)) {
             throw new IllegalArgumentException("status must be FINISHED or FAILED");
         }
-        String body = json.writeValueAsString(Map.of(
-                "queryId", descriptor.queryId(),
-                "attempt", descriptor.attempt(),
-                "eventId", UUID.randomUUID(),
-                "status", status,
-                "jobToken", descriptor.jobToken()));
-        HttpRequest request = HttpRequest.newBuilder(descriptor.callbackUrl())
+        callback(callbackUrl, queryId, attempt, jobToken, status, null, null);
+    }
+
+    private void callback(
+            URI callbackUrl, UUID queryId, int attempt, String jobToken, String status,
+            URI resultPath, String resultFormat) throws IOException, InterruptedException {
+        if (!"FINISHED".equals(status) && !"FAILED".equals(status)) {
+            throw new IllegalArgumentException("status must be FINISHED or FAILED");
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("queryId", Objects.requireNonNull(queryId, "queryId"));
+        payload.put("attempt", attempt);
+        payload.put("eventId", UUID.randomUUID());
+        payload.put("status", status);
+        payload.put("jobToken", requireText(jobToken, "jobToken"));
+        if (resultPath != null) {
+            payload.put("resultPath", resultPath);
+            payload.put("resultFormat", resultFormat);
+        }
+        String body = json.writeValueAsString(payload);
+        HttpRequest request = HttpRequest.newBuilder(Objects.requireNonNull(callbackUrl, "callbackUrl"))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
-        requireSuccess(httpClient.send(request, HttpResponse.BodyHandlers.ofString()), descriptor.callbackUrl());
+        requireSuccess(httpClient.send(request, HttpResponse.BodyHandlers.ofString()), callbackUrl);
     }
 
     private String get(URI url, String jobToken) throws IOException, InterruptedException {
@@ -90,6 +117,7 @@ public final class TaskDescriptorClient {
             String schema,
             String gravitinoUrl,
             String metalake,
+            String exportFormat,
             String resultPath,
             int maxRows,
             URI callbackUrl,
@@ -106,6 +134,12 @@ public final class TaskDescriptorClient {
             requireText(schema, "schema");
             requireText(gravitinoUrl, "gravitinoUrl");
             requireText(metalake, "metalake");
+            exportFormat = exportFormat == null || exportFormat.isBlank()
+                    ? "CSV"
+                    : exportFormat.toUpperCase(java.util.Locale.ROOT);
+            if (!exportFormat.equals("CSV") && !exportFormat.equals("PARQUET")) {
+                throw new IllegalArgumentException("exportFormat must be CSV or PARQUET");
+            }
             requireText(resultPath, "resultPath");
             if (maxRows < 1) {
                 throw new IllegalArgumentException("maxRows must be positive");
@@ -119,5 +153,12 @@ public final class TaskDescriptorClient {
                 throw new IllegalArgumentException(name + " must not be blank");
             }
         }
+    }
+
+    private static String requireText(String value, String name) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(name + " must not be blank");
+        }
+        return value;
     }
 }

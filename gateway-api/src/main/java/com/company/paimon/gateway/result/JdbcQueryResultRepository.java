@@ -1,0 +1,89 @@
+package com.company.paimon.gateway.result;
+
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+import java.net.URI;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+
+public final class JdbcQueryResultRepository implements QueryResultRepository {
+
+    private final JdbcTemplate jdbc;
+
+    public JdbcQueryResultRepository(JdbcTemplate jdbc) {
+        this.jdbc = Objects.requireNonNull(jdbc, "jdbc");
+    }
+
+    @Override
+    public boolean save(ResultRecord result) {
+        Objects.requireNonNull(result, "result");
+        try {
+            return jdbc.update("""
+                            INSERT INTO query_result (
+                                query_id, attempt, tenant_id, requester_id, format, result_uri,
+                                size_bytes, checksum_sha256, expires_at, created_at)
+                            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM query_result_revocation
+                                WHERE query_id = ? AND attempt = ?)
+                            """,
+                    result.queryId(), result.attempt(), result.tenantId(), result.requesterId(), result.format(),
+                    result.resultUri().toString(), result.size(), result.checksum(), timestamp(result.expiresAt()),
+                    timestamp(result.createdAt()), result.queryId(), result.attempt()) == 1;
+        } catch (DuplicateKeyException duplicate) {
+            return findCurrent(result.queryId(), result.attempt(), result.createdAt()).isPresent();
+        }
+    }
+
+    @Override
+    public Optional<ResultRecord> findCurrent(UUID queryId, int attempt, Instant now) {
+        Objects.requireNonNull(queryId, "queryId");
+        Objects.requireNonNull(now, "now");
+        return jdbc.query("""
+                        SELECT r.query_id, r.attempt, r.tenant_id, r.requester_id, r.format, r.result_uri,
+                               r.size_bytes, r.checksum_sha256, r.expires_at, r.created_at
+                        FROM query_result r
+                        WHERE r.query_id = ? AND r.attempt = ? AND r.expires_at > ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM query_result_revocation v
+                              WHERE v.query_id = r.query_id AND v.attempt = r.attempt)
+                        """,
+                (resultSet, rowNumber) -> record(resultSet), queryId, attempt, timestamp(now)).stream().findFirst();
+    }
+
+    @Override
+    public void revoke(UUID queryId, int attempt, Instant revokedAt) {
+        Objects.requireNonNull(queryId, "queryId");
+        Objects.requireNonNull(revokedAt, "revokedAt");
+        try {
+            jdbc.update("INSERT INTO query_result_revocation (query_id, attempt, revoked_at) VALUES (?, ?, ?)",
+                    queryId, attempt, timestamp(revokedAt));
+        } catch (DuplicateKeyException ignored) {
+            // Revocation is intentionally idempotent.
+        }
+    }
+
+    private static ResultRecord record(ResultSet resultSet) throws SQLException {
+        return new ResultRecord(
+                resultSet.getObject("query_id", UUID.class),
+                resultSet.getInt("attempt"),
+                resultSet.getString("tenant_id"),
+                resultSet.getString("requester_id"),
+                resultSet.getString("format"),
+                URI.create(resultSet.getString("result_uri")),
+                resultSet.getLong("size_bytes"),
+                resultSet.getString("checksum_sha256"),
+                resultSet.getTimestamp("expires_at").toInstant(),
+                resultSet.getTimestamp("created_at").toInstant());
+    }
+
+    private static Timestamp timestamp(Instant instant) {
+        return Timestamp.from(instant);
+    }
+}

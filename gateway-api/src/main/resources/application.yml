@@ -9,3 +9,27 @@ metadata:
     max-size: 256
     ttl: 5m
   tenant-policies: {}
+
+gateway:
+  base-url: ${GATEWAY_BASE_URL:http://localhost:8080}
+  job-token-secret: ${GATEWAY_JOB_TOKEN_SECRET:local-development-job-token-secret}
+
+flink:
+  namespace: ${FLINK_NAMESPACE:paimon-gateway}
+
+gravitino:
+  base-url: ${GRAVITINO_URL:http://localhost:8090}
+  metalake: ${GRAVITINO_METALAKE:default}
+
+runtime-descriptor:
+  max-rows: ${QUERY_MAX_ROWS:100}
+  callback-url: ${RUNNER_CALLBACK_URL:http://localhost:8080/internal/query-events}
+
+result-storage:
+  base-uri: ${RESULT_STORAGE_BASE_URI:file:///results/}
+  claim-name: ${RESULT_STORAGE_CLAIM_NAME:paimon-query-results}
+
+result-access:
+  lifetime: ${RESULT_ACCESS_LIFETIME:5m}
+  signing-secret: ${RESULT_ACCESS_SIGNING_SECRET:local-development-result-signing-secret}
+  download-base-uri: ${RESULT_DOWNLOAD_BASE_URI:http://localhost:8080/api/query-results/download}

@@ -7,14 +7,17 @@ import org.springframework.stereotype.Component;
 public final class RuntimeDescriptorSettings {
 
     private final String gravitinoUrl;
+    private final String metalake;
     private final int maxRows;
     private final String callbackUrl;
 
     public RuntimeDescriptorSettings(
             @Value("${gravitino.base-url:http://localhost:8090}") String gravitinoUrl,
+            @Value("${gravitino.metalake:default}") String metalake,
             @Value("${runtime-descriptor.max-rows:100}") int maxRows,
             @Value("${runtime-descriptor.callback-url:http://localhost:8080/internal/query-events}") String callbackUrl) {
         this.gravitinoUrl = requireText(gravitinoUrl, "gravitinoUrl");
+        this.metalake = requireText(metalake, "metalake");
         if (maxRows <= 0) {
             throw new IllegalArgumentException("maxRows must be positive");
         }
@@ -24,11 +27,15 @@ public final class RuntimeDescriptorSettings {
 
     static RuntimeDescriptorSettings defaults() {
         return new RuntimeDescriptorSettings(
-                "http://localhost:8090", 100, "http://localhost:8080/internal/query-events");
+                "http://localhost:8090", "default", 100, "http://localhost:8080/internal/query-events");
     }
 
     String gravitinoUrl() {
         return gravitinoUrl;
+    }
+
+    String metalake() {
+        return metalake;
     }
 
     int maxRows() {

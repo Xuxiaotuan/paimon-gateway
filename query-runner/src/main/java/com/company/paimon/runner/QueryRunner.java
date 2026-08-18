@@ -8,7 +8,10 @@ import org.apache.flink.table.api.TableResult;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
 
 public final class QueryRunner {
 
@@ -16,44 +19,65 @@ public final class QueryRunner {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 2) {
-            throw new IllegalArgumentException("Usage: QueryRunner --descriptor-url=<server-issued-url> --job-token=<token>");
-        }
-        String descriptorUrl = null;
-        String jobToken = null;
-        for (String argument : args) {
-            if (argument.startsWith("--descriptor-url=") && descriptorUrl == null) {
-                descriptorUrl = argument.substring("--descriptor-url=".length());
-            } else if (argument.startsWith("--job-token=") && jobToken == null) {
-                jobToken = argument.substring("--job-token=".length());
-            } else {
-                throw new IllegalArgumentException("Usage: QueryRunner --descriptor-url=<server-issued-url> --job-token=<token>");
-            }
-        }
-        if (descriptorUrl == null || descriptorUrl.isBlank() || jobToken == null || jobToken.isBlank()) {
-            throw new IllegalArgumentException("Usage: QueryRunner --descriptor-url=<server-issued-url> --job-token=<token>");
-        }
-        run(URI.create(descriptorUrl), jobToken);
+        LaunchContext launch = parseLaunchContext(args);
+        TaskDescriptorClient client = new TaskDescriptorClient(HttpClient.newHttpClient(), new ObjectMapper());
+        run(launch, client);
     }
 
-    static void run(URI descriptorUrl, String jobToken) throws Exception {
+    static LaunchContext parseLaunchContext(String[] args) {
+        if (args.length != 5) {
+            throw usage();
+        }
+        Map<String, String> values = new LinkedHashMap<>();
+        for (String argument : args) {
+            int separator = argument.indexOf('=');
+            if (!argument.startsWith("--") || separator < 3
+                    || values.putIfAbsent(argument.substring(2, separator), argument.substring(separator + 1)) != null) {
+                throw usage();
+            }
+        }
+        try {
+            return new LaunchContext(
+                    URI.create(values.get("descriptor-url")), URI.create(values.get("callback-url")),
+                    UUID.fromString(values.get("query-id")), Integer.parseInt(values.get("attempt")),
+                    values.get("job-token"));
+        } catch (RuntimeException failure) {
+            throw usage();
+        }
+    }
+
+    static void run(LaunchContext launch, TaskDescriptorClient client) throws Exception {
         ObjectMapper json = new ObjectMapper();
-        TaskDescriptorClient client = new TaskDescriptorClient(HttpClient.newHttpClient(), json);
-        TaskDescriptorClient.TaskDescriptor descriptor = client.fetch(descriptorUrl, jobToken);
+        TaskDescriptorClient.TaskDescriptor descriptor;
+        try {
+            descriptor = client.fetch(launch.descriptorUrl(), launch.jobToken());
+        } catch (Exception failure) {
+            try {
+                client.callback(launch.callbackUrl(), launch.queryId(), launch.attempt(), launch.jobToken(), "FAILED");
+            } catch (Exception callbackFailure) {
+                failure.addSuppressed(callbackFailure);
+            }
+            throw failure;
+        }
         try {
             TableEnvironment tableEnvironment = TableEnvironment.create(EnvironmentSettings.inBatchMode());
             registerCatalog(tableEnvironment, descriptor.catalog(), client.loadCatalogProperties(descriptor));
             tableEnvironment.useCatalog(descriptor.catalog());
             tableEnvironment.useDatabase(descriptor.schema());
             TableResult result = tableEnvironment.executeSql(descriptor.sql());
+            Path output;
+            String resultFormat;
             if ("PREVIEW".equals(descriptor.intent())) {
-                new PreviewResultWriter(json).write(result, outputFile(descriptor.resultPath()), descriptor.maxRows());
+                output = outputFile(descriptor.resultPath());
+                new PreviewResultWriter(json).write(result, output, descriptor.maxRows());
+                resultFormat = "JSON";
             } else if ("EXPORT".equals(descriptor.intent())) {
-                new ExportResultWriter().write(result, outputDirectory(descriptor.resultPath()), "CSV");
+                resultFormat = descriptor.exportFormat();
+                output = new ExportResultWriter().write(result, outputDirectory(descriptor.resultPath()), resultFormat);
             } else {
                 throw new IllegalArgumentException("Unsupported descriptor intent: " + descriptor.intent());
             }
-            client.callback(descriptor, "FINISHED");
+            client.callback(descriptor, "FINISHED", output.toUri(), resultFormat);
         } catch (Exception failure) {
             try {
                 client.callback(descriptor, "FAILED");
@@ -62,6 +86,11 @@ public final class QueryRunner {
             }
             throw failure;
         }
+    }
+
+    private static IllegalArgumentException usage() {
+        return new IllegalArgumentException("Usage: QueryRunner --descriptor-url=<url> --job-token=<token> "
+                + "--callback-url=<url> --query-id=<uuid> --attempt=<number>");
     }
 
     private static Path outputFile(String resultPath) {
@@ -82,5 +111,19 @@ public final class QueryRunner {
 
     private static String escape(String value) {
         return value.replace("'", "''");
+    }
+
+    record LaunchContext(URI descriptorUrl, URI callbackUrl, UUID queryId, int attempt, String jobToken) {
+        LaunchContext {
+            Objects.requireNonNull(descriptorUrl, "descriptorUrl");
+            Objects.requireNonNull(callbackUrl, "callbackUrl");
+            Objects.requireNonNull(queryId, "queryId");
+            if (attempt < 0) {
+                throw new IllegalArgumentException("attempt must not be negative");
+            }
+            if (jobToken == null || jobToken.isBlank()) {
+                throw new IllegalArgumentException("jobToken must not be blank");
+            }
+        }
     }
 }

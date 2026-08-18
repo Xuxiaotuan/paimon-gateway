@@ -1,33 +1,53 @@
 package com.company.paimon.gateway.job;
 
+import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.result.ResultAccessService;
 import com.company.paimon.gateway.result.ResultPathFactory;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.Objects;
-import java.util.function.Consumer;
 
-/** Cancels a task and removes only its server-owned result prefix. */
+/** Revokes result access, cancels the Flink resource, and deletes only the issued task prefix. */
 public final class QueryCleanupService {
 
-    private final Path resultRoot;
+    private final ResultPathFactory resultPaths;
     private final ResultAccessService access;
-    private final Consumer<QueryJob> crDeleter;
+    private final FlinkJobGateway flink;
 
-    public QueryCleanupService(Path resultRoot, ResultAccessService access, Consumer<QueryJob> crDeleter) {
-        this.resultRoot = Objects.requireNonNull(resultRoot, "resultRoot").toAbsolutePath().normalize();
+    public QueryCleanupService(ResultPathFactory resultPaths, ResultAccessService access, FlinkJobGateway flink) {
+        this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
         this.access = Objects.requireNonNull(access, "access");
-        this.crDeleter = Objects.requireNonNull(crDeleter, "crDeleter");
+        this.flink = Objects.requireNonNull(flink, "flink");
     }
 
     public void cancel(QueryJob job) {
         Objects.requireNonNull(job, "job");
-        crDeleter.accept(job);
         access.revoke(job.queryId(), job.attempt());
-        deleteResultPrefix(job);
+
+        RuntimeException failure = null;
+        try {
+            flink.cancel(job);
+        } catch (RuntimeException crFailure) {
+            failure = crFailure;
+        }
+
+        try {
+            deleteResultPrefix(job);
+        } catch (RuntimeException cleanupFailure) {
+            if (failure == null) {
+                failure = cleanupFailure;
+            } else {
+                failure.addSuppressed(cleanupFailure);
+            }
+        }
+
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     public void cleanup(QueryJob job) {
@@ -35,8 +55,13 @@ public final class QueryCleanupService {
     }
 
     private void deleteResultPrefix(QueryJob job) {
-        Path prefix = resultRoot.resolve(new ResultPathFactory().resultPath(job.tenantId(), job.queryId(), job.attempt())).normalize();
-        if (!prefix.startsWith(resultRoot)) {
+        URI prefixUri = URI.create(resultPaths.resultPath(job.tenantId(), job.queryId(), job.attempt()));
+        if (!"file".equals(prefixUri.getScheme())) {
+            throw new IllegalStateException("No cleanup adapter for result URI scheme: " + prefixUri.getScheme());
+        }
+        Path root = Path.of(resultPaths.baseUri()).toAbsolutePath().normalize();
+        Path prefix = Path.of(prefixUri).toAbsolutePath().normalize();
+        if (!prefix.startsWith(root) || prefix.equals(root)) {
             throw new IllegalArgumentException("result prefix escapes result root");
         }
         if (!Files.exists(prefix)) {

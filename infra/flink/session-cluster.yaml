@@ -10,6 +10,17 @@ spec:
   flinkVersion: v1_19
   mode: kubernetes-session
   serviceAccount: flink
+  podTemplate:
+    spec:
+      containers:
+        - name: flink-main-container
+          volumeMounts:
+            - name: query-results
+              mountPath: /results
+      volumes:
+        - name: query-results
+          persistentVolumeClaim:
+            claimName: paimon-query-results
   jobManager:
     resource:
       cpu: 1

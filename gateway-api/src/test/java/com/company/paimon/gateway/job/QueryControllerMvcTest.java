@@ -1,6 +1,7 @@
 package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.result.ResultPathFactory;
+import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.jayway.jsonpath.JsonPath;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -14,6 +15,7 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import java.net.URI;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -58,7 +60,8 @@ class QueryControllerMvcTest {
         assertThat(flink.submissions).hasSize(1);
         FlinkSubmission submission = flink.submissions.get(0);
         assertThat(submission.queryId()).isEqualTo(UUID.fromString(queryId));
-        assertThat(submission.resultPath()).isEqualTo("queries/trusted-tenant/" + queryId + "/0/");
+        assertThat(submission.resultPath()).isEqualTo(
+                "file:///shared/results/queries/trusted-tenant/" + queryId + "/0/");
         assertThat(submission.requesterId()).isEqualTo("trusted-requester");
     }
 
@@ -119,7 +122,11 @@ class QueryControllerMvcTest {
                 .andExpect(jsonPath("$.catalog").value("sales"))
                 .andExpect(jsonPath("$.schema").value("reporting"))
                 .andExpect(jsonPath("$.gravitinoUrl").value("http://localhost:8090"))
-                .andExpect(jsonPath("$.resultPath").value("queries/trusted-tenant/" + queryId + "/0/"))
+                .andExpect(jsonPath("$.intent").value("PREVIEW"))
+                .andExpect(jsonPath("$.metalake").value("default"))
+                .andExpect(jsonPath("$.exportFormat").value("CSV"))
+                .andExpect(jsonPath("$.resultPath").value(
+                        "file:///shared/results/queries/trusted-tenant/" + queryId + "/0/"))
                 .andExpect(jsonPath("$.maxRows").value(100))
                 .andExpect(jsonPath("$.callbackUrl").value("http://localhost:8080/internal/query-events"))
                 .andExpect(jsonPath("$.jobToken").value(jobToken))
@@ -170,7 +177,7 @@ class QueryControllerMvcTest {
             return new QuerySubmissionService(
                     new InMemoryQueryJobTransitionStore(),
                     flinkJobGateway,
-                    new ResultPathFactory(),
+                    new ResultPathFactory(URI.create("file:///shared/results/")),
                     new JobTokenService("mvc-test-secret"),
                     Clock.fixed(Instant.parse("2026-08-16T02:00:00Z"), ZoneOffset.UTC));
         }
@@ -195,6 +202,10 @@ class QueryControllerMvcTest {
         @Override
         public void submit(QueryJob job, String resultPath, String jobToken) {
             submissions.add(new FlinkSubmission(job.queryId(), resultPath, job.requesterId(), jobToken));
+        }
+
+        @Override
+        public void cancel(QueryJob job) {
         }
 
         void clear() {

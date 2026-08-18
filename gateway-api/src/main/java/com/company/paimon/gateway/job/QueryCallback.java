@@ -1,9 +1,17 @@
 package com.company.paimon.gateway.job;
 
+import java.net.URI;
 import java.util.Objects;
 import java.util.UUID;
 
-public record QueryCallback(UUID queryId, int attempt, UUID eventId, QueryStatus status, String jobToken) {
+public record QueryCallback(
+        UUID queryId,
+        int attempt,
+        UUID eventId,
+        QueryStatus status,
+        String jobToken,
+        URI resultPath,
+        String resultFormat) {
 
     public QueryCallback {
         Objects.requireNonNull(queryId, "queryId");
@@ -15,5 +23,12 @@ public record QueryCallback(UUID queryId, int attempt, UUID eventId, QueryStatus
         if (jobToken == null || jobToken.isBlank()) {
             throw new IllegalArgumentException("jobToken must not be blank");
         }
+        if ((resultPath == null) != (resultFormat == null || resultFormat.isBlank())) {
+            throw new IllegalArgumentException("resultPath and resultFormat must be provided together");
+        }
+    }
+
+    public QueryCallback(UUID queryId, int attempt, UUID eventId, QueryStatus status, String jobToken) {
+        this(queryId, attempt, eventId, status, jobToken, null, null);
     }
 }

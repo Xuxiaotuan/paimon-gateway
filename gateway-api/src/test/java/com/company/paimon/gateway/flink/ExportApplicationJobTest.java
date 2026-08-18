@@ -20,12 +20,15 @@ class ExportApplicationJobTest {
                 "{}", "sales", "reporting", "SELECT id FROM orders", null, Instant.EPOCH, Instant.EPOCH);
 
         GenericKubernetesResource resource = Fabric8FlinkJobGateway.applicationJob(
-                export, URI.create("http://gateway.example"), "job-token");
+                export, URI.create("http://gateway.example"), "job-token",
+                URI.create("file:///results/"), "paimon-query-results");
 
         assertThat(resource.getKind()).isEqualTo("FlinkDeployment");
         assertThat(resource.getMetadata().getLabels()).containsEntry("gateway/query-id", export.queryId().toString());
         Map<?, ?> spec = (Map<?, ?>) resource.getAdditionalProperties().get("spec");
         Map<?, ?> job = (Map<?, ?>) spec.get("job");
         assertThat(job.get("entryClass")).isEqualTo("com.company.paimon.runner.QueryRunner");
+        Map<?, ?> podTemplate = (Map<?, ?>) spec.get("podTemplate");
+        assertThat(podTemplate).extracting("spec").asString().contains("paimon-query-results", "/results");
     }
 }

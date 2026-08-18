@@ -73,7 +73,10 @@ class FlinkStatusReconcilerTest {
         assertThat(arguments).isEqualTo(List.of(
                         "--descriptor-url=http://gateway.internal/internal/query-jobs/" + job.queryId()
                                 + "/attempts/0/runtime-descriptor",
-                        "--job-token=descriptor-token"));
+                        "--job-token=descriptor-token",
+                        "--callback-url=http://gateway.internal/internal/query-events",
+                        "--query-id=" + job.queryId(),
+                        "--attempt=0"));
     }
 
     private QueryJob job(int attempt) {

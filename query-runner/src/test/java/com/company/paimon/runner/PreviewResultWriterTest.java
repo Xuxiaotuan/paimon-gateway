@@ -78,7 +78,7 @@ class PreviewResultWriterTest {
 
             TaskDescriptorClient.TaskDescriptor descriptor = client.fetch(descriptorUri, "descriptor-token");
             Map<String, String> properties = client.loadCatalogProperties(descriptor);
-            client.callback(descriptor, "FINISHED");
+            client.callback(descriptor, "FINISHED", URI.create("file:///results/data.json"), "JSON");
 
             assertEquals("SELECT 1", descriptor.sql());
             assertEquals(Map.of("warehouse", "file:///warehouse", "type", "paimon"), properties);
@@ -109,6 +109,8 @@ class PreviewResultWriterTest {
                 JsonNode callback = json.readTree(exchange.getRequestBody());
                 assertEquals("FINISHED", callback.path("status").asText());
                 assertEquals("signed-token", callback.path("jobToken").asText());
+                assertEquals("file:///results/data.json", callback.path("resultPath").asText());
+                assertEquals("JSON", callback.path("resultFormat").asText());
                 assertTrue(callback.path("eventId").isTextual());
                 yield "{\"applied\":true}";
             }

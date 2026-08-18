@@ -1,0 +1,128 @@
+package com.company.paimon.gateway.result;
+
+import com.company.paimon.gateway.job.QueryJob;
+import com.company.paimon.gateway.job.QueryStatus;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+
+import javax.sql.DataSource;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class JdbcResultAccessServiceTest {
+
+    private static final Instant NOW = Instant.parse("2026-08-18T10:00:00Z");
+
+    @TempDir
+    Path resultRoot;
+
+    private DataSource dataSource;
+    private ResultPathFactory paths;
+
+    @BeforeEach
+    void migrateDatabase() {
+        dataSource = new DriverManagerDataSource(
+                "jdbc:h2:mem:results-" + UUID.randomUUID() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", "");
+        Flyway.configure().dataSource(dataSource).load().migrate();
+        paths = new ResultPathFactory(resultRoot.toUri());
+    }
+
+    @Test
+    void completedMetadataRemainsDownloadableAfterServiceRestart() throws Exception {
+        QueryJob job = finishedJob();
+        Path output = output(job, "data.csv");
+        Files.createDirectories(output.getParent());
+        Files.writeString(output, "id\n1\n");
+        ResultAccessService first = service();
+
+        ResultAccessService.ResultMetadata metadata = first.recordCompleted(job, output.toUri(), "CSV");
+        ResultAccessService restarted = service();
+        ResultAccessService.DownloadGrant grant = restarted.authorizeDownload(
+                job.queryId(), job.attempt(), job.tenantId(), job.requesterId());
+
+        assertThat(metadata.resultUri()).isEqualTo(output.toUri());
+        assertThat(metadata.size()).isEqualTo(5);
+        assertThat(metadata.checksum()).hasSize(64);
+        assertThat(grant.url().toString()).startsWith("http://gateway.test/api/query-results/download?token=");
+        assertThat(restarted.download(grant.url())).isEqualTo(output);
+    }
+
+    @Test
+    void revocationFromAnotherServiceInvalidatesAnExistingGrant() throws Exception {
+        QueryJob job = finishedJob();
+        Path output = output(job, "data.csv");
+        Files.createDirectories(output.getParent());
+        Files.writeString(output, "id\n1\n");
+        ResultAccessService issuer = service();
+        issuer.recordCompleted(job, output.toUri(), "CSV");
+        ResultAccessService.DownloadGrant grant = issuer.authorizeDownload(
+                job.queryId(), job.attempt(), job.tenantId(), job.requesterId());
+
+        service().revoke(job.queryId(), job.attempt());
+
+        assertThatThrownBy(() -> issuer.download(grant.url()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Result is unavailable");
+    }
+
+    @Test
+    void revocationTombstoneRejectsLateResultPublication() throws Exception {
+        QueryJob job = finishedJob();
+        Path output = output(job, "data.csv");
+        Files.createDirectories(output.getParent());
+        Files.writeString(output, "id\n1\n");
+        ResultAccessService access = service();
+        access.revoke(job.queryId(), job.attempt());
+
+        assertThatThrownBy(() -> access.recordCompleted(job, output.toUri(), "CSV"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Result access was revoked");
+        assertThat(new JdbcTemplate(dataSource).queryForObject(
+                "SELECT count(*) FROM query_result", Integer.class)).isZero();
+    }
+
+    @Test
+    void completedOutputMustMatchIssuedPrefixAndFormat() throws Exception {
+        QueryJob job = finishedJob();
+        Path outside = resultRoot.resolve("other/data.csv");
+        Files.createDirectories(outside.getParent());
+        Files.writeString(outside, "id\n1\n");
+
+        assertThatThrownBy(() -> service().recordCompleted(job, outside.toUri(), "CSV"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("output must match the issued result URI contract");
+    }
+
+    private ResultAccessService service() {
+        return new ResultAccessService(
+                paths,
+                new JdbcQueryResultRepository(new JdbcTemplate(dataSource)),
+                Clock.fixed(NOW, ZoneOffset.UTC),
+                Duration.ofMinutes(5),
+                "test-signing-secret",
+                URI.create("http://gateway.test/api/query-results/download"));
+    }
+
+    private Path output(QueryJob job, String fileName) {
+        return Path.of(URI.create(paths.resultPath(job.tenantId(), job.queryId(), job.attempt()))).resolve(fileName);
+    }
+
+    private static QueryJob finishedJob() {
+        return new QueryJob(
+                UUID.randomUUID(), 0, QueryStatus.FINISHED, "EXPORT", "owner-a", "tenant-a", "{}",
+                "sales", "reporting", "SELECT id FROM orders", null, NOW, NOW, "CSV");
+    }
+}

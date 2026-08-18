@@ -17,7 +17,8 @@ public record QueryJob(
         String sql,
         String crName,
         Instant createdAt,
-        Instant updatedAt) {
+        Instant updatedAt,
+        String exportFormat) {
 
     public QueryJob {
         Objects.requireNonNull(queryId, "queryId");
@@ -34,6 +35,15 @@ public record QueryJob(
         requireText(sql, "sql");
         Objects.requireNonNull(createdAt, "createdAt");
         Objects.requireNonNull(updatedAt, "updatedAt");
+        exportFormat = normalizeExportFormat(exportFormat);
+    }
+
+    public QueryJob(
+            UUID queryId, int attempt, QueryStatus status, String intent, String requesterId, String tenantId,
+            String policySnapshot, String catalog, String schema, String sql, String crName,
+            Instant createdAt, Instant updatedAt) {
+        this(queryId, attempt, status, intent, requesterId, tenantId, policySnapshot, catalog, schema, sql,
+                crName, createdAt, updatedAt, "CSV");
     }
 
     public QueryJob withStatus(QueryStatus status, Instant updatedAt) {
@@ -50,12 +60,21 @@ public record QueryJob(
                 sql,
                 crName,
                 createdAt,
-                updatedAt);
+                updatedAt,
+                exportFormat);
     }
 
     private static void requireText(String value, String name) {
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException(name + " must not be blank");
         }
+    }
+
+    private static String normalizeExportFormat(String value) {
+        String normalized = value == null || value.isBlank() ? "CSV" : value.toUpperCase(java.util.Locale.ROOT);
+        if (!normalized.equals("CSV") && !normalized.equals("PARQUET")) {
+            throw new IllegalArgumentException("exportFormat must be CSV or PARQUET");
+        }
+        return normalized;
     }
 }

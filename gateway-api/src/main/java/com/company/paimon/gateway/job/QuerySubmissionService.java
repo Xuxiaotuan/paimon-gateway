@@ -1,8 +1,8 @@
 package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.result.ResultPathFactory;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.stereotype.Service;
+import com.company.paimon.gateway.flink.FlinkJobGateway;
+import com.company.paimon.gateway.result.ResultAccessService;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -12,7 +12,6 @@ import java.util.UUID;
 import static com.company.paimon.gateway.job.QueryStatus.ANALYZING;
 import static com.company.paimon.gateway.job.QueryStatus.SUBMITTED;
 
-@Service
 public final class QuerySubmissionService {
 
     private final InMemoryQueryJobTransitionStore store;
@@ -22,16 +21,7 @@ public final class QuerySubmissionService {
     private final JobTokenService jobTokens;
     private final Clock clock;
     private final RuntimeDescriptorSettings runtimeDescriptorSettings;
-
-    public QuerySubmissionService() {
-        this(RuntimeDescriptorSettings.defaults());
-    }
-
-    @Autowired
-    public QuerySubmissionService(RuntimeDescriptorSettings runtimeDescriptorSettings) {
-        this(new InMemoryQueryJobTransitionStore(), (job, resultPath, jobToken) -> { }, new ResultPathFactory(),
-                new JobTokenService("local-development-job-token-secret"), Clock.systemUTC(), runtimeDescriptorSettings);
-    }
+    private final ResultAccessService resultAccess;
 
     public QuerySubmissionService(
             InMemoryQueryJobTransitionStore store,
@@ -56,6 +46,25 @@ public final class QuerySubmissionService {
         this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
+        this.resultAccess = null;
+    }
+
+    public QuerySubmissionService(
+            InMemoryQueryJobTransitionStore store,
+            FlinkJobGateway flinkJobGateway,
+            ResultPathFactory resultPaths,
+            JobTokenService jobTokens,
+            Clock clock,
+            RuntimeDescriptorSettings runtimeDescriptorSettings,
+            ResultAccessService resultAccess) {
+        this.store = Objects.requireNonNull(store, "store");
+        this.transitions = new QueryJobTransitionService(store, new QueryJobStateMachine(), clock);
+        this.flinkJobGateway = Objects.requireNonNull(flinkJobGateway, "flinkJobGateway");
+        this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
+        this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
+        this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
     }
 
     public synchronized QueryJob submit(QuerySubmission submission) {
@@ -68,7 +77,8 @@ public final class QuerySubmissionService {
         Instant now = clock.instant();
         QueryJob analyzing = new QueryJob(
                 UUID.randomUUID(), 0, ANALYZING, submission.intent(), submission.requesterId(), submission.tenantId(),
-                submission.policySnapshot(), submission.catalog(), submission.schema(), submission.sql(), null, now, now);
+                submission.policySnapshot(), submission.catalog(), submission.schema(), submission.sql(), null, now, now,
+                submission.exportFormat());
         store.save(analyzing, submission.idempotencyKey());
         QueryJob submitted = transitions.transition(new QueryJobTransition(
                 analyzing.queryId(), analyzing.attempt(), UUID.randomUUID(), ANALYZING, SUBMITTED)).job();
@@ -85,12 +95,28 @@ public final class QuerySubmissionService {
         if (!jobTokens.verifies(job, callback.jobToken())) {
             throw new SecurityException("Invalid job token");
         }
-        return transitions.transition(new QueryJobTransition(
+        QueryJobTransitionResult result = transitions.transition(new QueryJobTransition(
                 callback.queryId(), callback.attempt(), callback.eventId(), job.status(), callback.status()));
+        if (result.applied() && callback.status() == QueryStatus.FINISHED && callback.resultPath() != null) {
+            if (resultAccess == null) {
+                throw new IllegalStateException("Result access service is not configured");
+            }
+            resultAccess.recordCompleted(result.job(), callback.resultPath(), callback.resultFormat());
+        }
+        return result;
     }
 
     public String jobToken(QueryJob job) {
         return jobTokens.issue(Objects.requireNonNull(job, "job"));
+    }
+
+    public QueryJob findAuthorized(UUID queryId, int attempt, TrustedRequestContext context) {
+        Objects.requireNonNull(context, "context");
+        QueryJob job = store.find(Objects.requireNonNull(queryId, "queryId"), attempt);
+        if (!job.tenantId().equals(context.tenantId()) || !job.requesterId().equals(context.requesterId())) {
+            throw new SecurityException("Query access is not authorized");
+        }
+        return job;
     }
 
     public RuntimeDescriptor runtimeDescriptor(UUID queryId, int attempt, String jobToken) {
@@ -101,10 +127,13 @@ public final class QuerySubmissionService {
         return new RuntimeDescriptor(
                 job.queryId(),
                 job.attempt(),
+                job.intent(),
                 job.sql(),
                 job.catalog(),
                 job.schema(),
                 runtimeDescriptorSettings.gravitinoUrl(),
+                runtimeDescriptorSettings.metalake(),
+                job.exportFormat(),
                 resultPaths.resultPath(job.tenantId(), job.queryId(), job.attempt()),
                 runtimeDescriptorSettings.maxRows(),
                 runtimeDescriptorSettings.callbackUrl(),

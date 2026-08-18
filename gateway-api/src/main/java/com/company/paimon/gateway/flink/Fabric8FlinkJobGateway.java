@@ -7,6 +7,7 @@ import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 
 import java.net.URI;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -34,11 +35,19 @@ public final class Fabric8FlinkJobGateway implements FlinkJobGateway {
     private final KubernetesClient client;
     private final String namespace;
     private final URI gatewayBaseUri;
+    private final URI resultBaseUri;
+    private final String resultClaimName;
 
-    public Fabric8FlinkJobGateway(KubernetesClient client, String namespace, URI gatewayBaseUri) {
+    public Fabric8FlinkJobGateway(
+            KubernetesClient client, String namespace, URI gatewayBaseUri, URI resultBaseUri, String resultClaimName) {
         this.client = Objects.requireNonNull(client, "client");
         this.namespace = requireText(namespace, "namespace");
         this.gatewayBaseUri = Objects.requireNonNull(gatewayBaseUri, "gatewayBaseUri");
+        this.resultBaseUri = Objects.requireNonNull(resultBaseUri, "resultBaseUri");
+        if (!"file".equals(resultBaseUri.getScheme())) {
+            throw new IllegalArgumentException("The shared result base URI must use the file scheme");
+        }
+        this.resultClaimName = requireText(resultClaimName, "resultClaimName");
     }
 
     @Override
@@ -49,7 +58,9 @@ public final class Fabric8FlinkJobGateway implements FlinkJobGateway {
         boolean export = "EXPORT".equals(job.intent());
         client.genericKubernetesResources(export ? FLINK_APPLICATION_JOB : FLINK_SESSION_JOB)
                 .inNamespace(namespace)
-                .resource(export ? applicationJob(job, gatewayBaseUri, jobToken) : sessionJob(job, gatewayBaseUri, jobToken))
+                .resource(export
+                        ? applicationJob(job, gatewayBaseUri, jobToken, resultBaseUri, resultClaimName)
+                        : sessionJob(job, gatewayBaseUri, jobToken))
                 .create();
     }
 
@@ -83,18 +94,27 @@ public final class Fabric8FlinkJobGateway implements FlinkJobGateway {
                         "entryClass", "com.company.paimon.runner.QueryRunner",
                         "args", List.of(
                                 "--descriptor-url=" + descriptorUri(job, gatewayBaseUri),
-                                "--job-token=" + jobToken),
+                                "--job-token=" + jobToken,
+                                "--callback-url=" + callbackUri(gatewayBaseUri),
+                                "--query-id=" + job.queryId(),
+                                "--attempt=" + job.attempt()),
                         "upgradeMode", "stateless")));
         return resource;
     }
 
-    static GenericKubernetesResource applicationJob(QueryJob job, URI gatewayBaseUri, String jobToken) {
+    static GenericKubernetesResource applicationJob(
+            QueryJob job, URI gatewayBaseUri, String jobToken, URI resultBaseUri, String resultClaimName) {
         Objects.requireNonNull(job, "job");
         if (!"EXPORT".equals(job.intent())) {
             throw new IllegalArgumentException("Application jobs are reserved for EXPORT");
         }
         Objects.requireNonNull(gatewayBaseUri, "gatewayBaseUri");
         requireText(jobToken, "jobToken");
+        if (!"file".equals(Objects.requireNonNull(resultBaseUri, "resultBaseUri").getScheme())) {
+            throw new IllegalArgumentException("The shared result base URI must use the file scheme");
+        }
+        requireText(resultClaimName, "resultClaimName");
+        String mountPath = Path.of(resultBaseUri).toString();
         GenericKubernetesResource resource = new GenericKubernetesResource();
         resource.setApiVersion("flink.apache.org/v1beta1");
         resource.setKind("FlinkDeployment");
@@ -108,12 +128,22 @@ public final class Fabric8FlinkJobGateway implements FlinkJobGateway {
         resource.setAdditionalProperty("spec", Map.of(
                 "image", "your-registry/flink-paimon-query:1.0.0",
                 "flinkVersion", "v1_19",
+                "podTemplate", Map.of("spec", Map.of(
+                        "containers", List.of(Map.of(
+                                "name", "flink-main-container",
+                                "volumeMounts", List.of(Map.of("name", "query-results", "mountPath", mountPath)))),
+                        "volumes", List.of(Map.of(
+                                "name", "query-results",
+                                "persistentVolumeClaim", Map.of("claimName", resultClaimName))))),
                 "job", Map.of(
                         "jarURI", "local:///opt/flink/lib/paimon-query-runner.jar",
                         "entryClass", "com.company.paimon.runner.QueryRunner",
                         "args", List.of(
                                 "--descriptor-url=" + descriptorUri(job, gatewayBaseUri),
-                                "--job-token=" + jobToken),
+                                "--job-token=" + jobToken,
+                                "--callback-url=" + callbackUri(gatewayBaseUri),
+                                "--query-id=" + job.queryId(),
+                                "--attempt=" + job.attempt()),
                         "upgradeMode", "stateless")));
         return resource;
     }
@@ -122,6 +152,10 @@ public final class Fabric8FlinkJobGateway implements FlinkJobGateway {
     private static URI descriptorUri(QueryJob job, URI gatewayBaseUri) {
         return gatewayBaseUri.resolve("/internal/query-jobs/" + job.queryId()
                 + "/attempts/" + job.attempt() + "/runtime-descriptor");
+    }
+
+    private static URI callbackUri(URI gatewayBaseUri) {
+        return gatewayBaseUri.resolve("/internal/query-events");
     }
 
     private static String crName(QueryJob job) {

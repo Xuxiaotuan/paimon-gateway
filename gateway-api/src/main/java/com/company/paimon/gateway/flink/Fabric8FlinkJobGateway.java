@@ -1,0 +1,100 @@
+package com.company.paimon.gateway.flink;
+
+import com.company.paimon.gateway.job.QueryJob;
+import io.fabric8.kubernetes.api.model.GenericKubernetesResource;
+import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
+import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
+
+import java.net.URI;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+public final class Fabric8FlinkJobGateway implements FlinkJobGateway {
+
+    private static final ResourceDefinitionContext FLINK_SESSION_JOB = new ResourceDefinitionContext.Builder()
+            .withGroup("flink.apache.org")
+            .withVersion("v1beta1")
+            .withKind("FlinkSessionJob")
+            .withPlural("flinksessionjobs")
+            .withNamespaced(true)
+            .build();
+    private static final String MANAGED_BY_LABEL = "app.kubernetes.io/managed-by";
+    private static final String QUERY_ID_LABEL = "gateway/query-id";
+    private static final String ATTEMPT_LABEL = "gateway/attempt";
+
+    private final KubernetesClient client;
+    private final String namespace;
+    private final URI gatewayBaseUri;
+
+    public Fabric8FlinkJobGateway(KubernetesClient client, String namespace, URI gatewayBaseUri) {
+        this.client = Objects.requireNonNull(client, "client");
+        this.namespace = requireText(namespace, "namespace");
+        this.gatewayBaseUri = Objects.requireNonNull(gatewayBaseUri, "gatewayBaseUri");
+    }
+
+    @Override
+    public void submit(QueryJob job, String resultPath, String jobToken) {
+        Objects.requireNonNull(job, "job");
+        requireText(resultPath, "resultPath");
+        requireText(jobToken, "jobToken");
+        client.genericKubernetesResources(FLINK_SESSION_JOB)
+                .inNamespace(namespace)
+                .resource(sessionJob(job, gatewayBaseUri, jobToken))
+                .create();
+    }
+
+    @Override
+    public void cancel(QueryJob job) {
+        Objects.requireNonNull(job, "job");
+        client.genericKubernetesResources(FLINK_SESSION_JOB)
+                .inNamespace(namespace)
+                .withName(crName(job))
+                .delete();
+    }
+
+    static GenericKubernetesResource sessionJob(QueryJob job, URI gatewayBaseUri, String jobToken) {
+        Objects.requireNonNull(job, "job");
+        Objects.requireNonNull(gatewayBaseUri, "gatewayBaseUri");
+        requireText(jobToken, "jobToken");
+        GenericKubernetesResource resource = new GenericKubernetesResource();
+        resource.setApiVersion("flink.apache.org/v1beta1");
+        resource.setKind("FlinkSessionJob");
+        resource.setMetadata(new ObjectMetaBuilder()
+                .withName(crName(job))
+                .withLabels(Map.of(
+                        MANAGED_BY_LABEL, "paimon-gateway",
+                        QUERY_ID_LABEL, job.queryId().toString(),
+                        ATTEMPT_LABEL, String.valueOf(job.attempt())))
+                .build());
+        resource.setAdditionalProperty("spec", Map.of(
+                "deploymentName", "paimon-query-session",
+                "job", Map.of(
+                        "jarURI", "local:///opt/flink/lib/paimon-query-runner.jar",
+                        "entryClass", "com.company.paimon.runner.QueryRunner",
+                        "args", List.of(
+                                "--descriptor-url=" + descriptorUri(job, gatewayBaseUri),
+                                "--job-token=" + jobToken),
+                        "upgradeMode", "stateless")));
+        return resource;
+    }
+
+    private static URI descriptorUri(QueryJob job, URI gatewayBaseUri) {
+        return gatewayBaseUri.resolve("/internal/query-jobs/" + job.queryId()
+                + "/attempts/" + job.attempt() + "/runtime-descriptor");
+    }
+
+    private static String crName(QueryJob job) {
+        return job.crName() == null || job.crName().isBlank()
+                ? "query-" + job.queryId() + "-" + job.attempt()
+                : job.crName();
+    }
+
+    private static String requireText(String value, String name) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(name + " must not be blank");
+        }
+        return value;
+    }
+}

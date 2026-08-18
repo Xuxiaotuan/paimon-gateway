@@ -23,15 +23,18 @@ public final class TaskDescriptorClient {
         this.json = Objects.requireNonNull(json, "json");
     }
 
-    public TaskDescriptor fetch(URI descriptorUrl) throws IOException, InterruptedException {
-        return json.readValue(get(descriptorUrl), TaskDescriptor.class);
+    public TaskDescriptor fetch(URI descriptorUrl, String jobToken) throws IOException, InterruptedException {
+        if (jobToken == null || jobToken.isBlank()) {
+            throw new IllegalArgumentException("jobToken must not be blank");
+        }
+        return json.readValue(get(descriptorUrl, jobToken), TaskDescriptor.class);
     }
 
     public Map<String, String> loadCatalogProperties(TaskDescriptor descriptor) throws IOException, InterruptedException {
         Objects.requireNonNull(descriptor, "descriptor");
         URI catalogUrl = URI.create(trimTrailingSlash(descriptor.gravitinoUrl())
                 + "/api/metalakes/" + descriptor.metalake() + "/catalogs/" + descriptor.catalog());
-        JsonNode properties = json.readTree(get(catalogUrl)).path("catalog").path("properties");
+        JsonNode properties = json.readTree(get(catalogUrl, null)).path("catalog").path("properties");
         if (!properties.isObject()) {
             throw new IOException("Gravitino catalog response does not contain properties");
         }
@@ -59,9 +62,12 @@ public final class TaskDescriptorClient {
         requireSuccess(httpClient.send(request, HttpResponse.BodyHandlers.ofString()), descriptor.callbackUrl());
     }
 
-    private String get(URI url) throws IOException, InterruptedException {
-        HttpRequest request = HttpRequest.newBuilder(url).GET().build();
-        return requireSuccess(httpClient.send(request, HttpResponse.BodyHandlers.ofString()), url);
+    private String get(URI url, String jobToken) throws IOException, InterruptedException {
+        HttpRequest.Builder request = HttpRequest.newBuilder(url).GET();
+        if (jobToken != null) {
+            request.header("X-Job-Token", jobToken);
+        }
+        return requireSuccess(httpClient.send(request.build(), HttpResponse.BodyHandlers.ofString()), url);
     }
 
     private static String requireSuccess(HttpResponse<String> response, URI url) throws IOException {

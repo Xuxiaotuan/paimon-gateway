@@ -76,7 +76,7 @@ class PreviewResultWriterTest {
             TaskDescriptorClient client = new TaskDescriptorClient(HttpClient.newHttpClient(), json);
             URI descriptorUri = server.uri("/internal/query-descriptors/job-1");
 
-            TaskDescriptorClient.TaskDescriptor descriptor = client.fetch(descriptorUri);
+            TaskDescriptorClient.TaskDescriptor descriptor = client.fetch(descriptorUri, "descriptor-token");
             Map<String, String> properties = client.loadCatalogProperties(descriptor);
             client.callback(descriptor, "FINISHED");
 
@@ -98,9 +98,12 @@ class PreviewResultWriterTest {
     private void respond(HttpExchange exchange, List<String> requests) throws IOException {
         requests.add(exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath());
         String body = switch (exchange.getRequestURI().getPath()) {
-            case "/internal/query-descriptors/job-1" -> """
-                    {"queryId":"00000000-0000-0000-0000-000000000001","attempt":0,"intent":"PREVIEW","sql":"SELECT 1","catalog":"paimon","schema":"default","gravitinoUrl":"%s","metalake":"default","resultPath":"file:///tmp/results/data.json","maxRows":100,"callbackUrl":"%s/internal/query-events","jobToken":"signed-token"}
-                    """.formatted(exchange.getLocalAddress().toString().replace("/", "http://"), exchange.getLocalAddress().toString().replace("/", "http://"));
+            case "/internal/query-descriptors/job-1" -> {
+                assertEquals("descriptor-token", exchange.getRequestHeaders().getFirst("X-Job-Token"));
+                yield """
+                        {"queryId":"00000000-0000-0000-0000-000000000001","attempt":0,"intent":"PREVIEW","sql":"SELECT 1","catalog":"paimon","schema":"default","gravitinoUrl":"%s","metalake":"default","resultPath":"file:///tmp/results/data.json","maxRows":100,"callbackUrl":"%s/internal/query-events","jobToken":"signed-token"}
+                        """.formatted(exchange.getLocalAddress().toString().replace("/", "http://"), exchange.getLocalAddress().toString().replace("/", "http://"));
+            }
             case "/api/metalakes/default/catalogs/paimon" -> "{" + "\"catalog\":{\"properties\":{\"warehouse\":\"file:///warehouse\"}}}";
             case "/internal/query-events" -> {
                 JsonNode callback = json.readTree(exchange.getRequestBody());

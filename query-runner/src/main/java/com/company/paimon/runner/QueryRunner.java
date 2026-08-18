@@ -16,16 +16,30 @@ public final class QueryRunner {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 1 || !args[0].startsWith("--descriptor-url=")) {
-            throw new IllegalArgumentException("Usage: QueryRunner --descriptor-url=<server-issued-url>");
+        if (args.length != 2) {
+            throw new IllegalArgumentException("Usage: QueryRunner --descriptor-url=<server-issued-url> --job-token=<token>");
         }
-        run(URI.create(args[0].substring("--descriptor-url=".length())));
+        String descriptorUrl = null;
+        String jobToken = null;
+        for (String argument : args) {
+            if (argument.startsWith("--descriptor-url=") && descriptorUrl == null) {
+                descriptorUrl = argument.substring("--descriptor-url=".length());
+            } else if (argument.startsWith("--job-token=") && jobToken == null) {
+                jobToken = argument.substring("--job-token=".length());
+            } else {
+                throw new IllegalArgumentException("Usage: QueryRunner --descriptor-url=<server-issued-url> --job-token=<token>");
+            }
+        }
+        if (descriptorUrl == null || descriptorUrl.isBlank() || jobToken == null || jobToken.isBlank()) {
+            throw new IllegalArgumentException("Usage: QueryRunner --descriptor-url=<server-issued-url> --job-token=<token>");
+        }
+        run(URI.create(descriptorUrl), jobToken);
     }
 
-    static void run(URI descriptorUrl) throws Exception {
+    static void run(URI descriptorUrl, String jobToken) throws Exception {
         ObjectMapper json = new ObjectMapper();
         TaskDescriptorClient client = new TaskDescriptorClient(HttpClient.newHttpClient(), json);
-        TaskDescriptorClient.TaskDescriptor descriptor = client.fetch(descriptorUrl);
+        TaskDescriptorClient.TaskDescriptor descriptor = client.fetch(descriptorUrl, jobToken);
         try {
             if (!"PREVIEW".equals(descriptor.intent())) {
                 throw new IllegalArgumentException("Only PREVIEW descriptors are supported");

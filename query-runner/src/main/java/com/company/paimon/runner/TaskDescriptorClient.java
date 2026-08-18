@@ -1,0 +1,117 @@
+package com.company.paimon.runner;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+
+public final class TaskDescriptorClient {
+
+    private final HttpClient httpClient;
+    private final ObjectMapper json;
+
+    public TaskDescriptorClient(HttpClient httpClient, ObjectMapper json) {
+        this.httpClient = Objects.requireNonNull(httpClient, "httpClient");
+        this.json = Objects.requireNonNull(json, "json");
+    }
+
+    public TaskDescriptor fetch(URI descriptorUrl) throws IOException, InterruptedException {
+        return json.readValue(get(descriptorUrl), TaskDescriptor.class);
+    }
+
+    public Map<String, String> loadCatalogProperties(TaskDescriptor descriptor) throws IOException, InterruptedException {
+        Objects.requireNonNull(descriptor, "descriptor");
+        URI catalogUrl = URI.create(trimTrailingSlash(descriptor.gravitinoUrl())
+                + "/api/metalakes/" + descriptor.metalake() + "/catalogs/" + descriptor.catalog());
+        JsonNode properties = json.readTree(get(catalogUrl)).path("catalog").path("properties");
+        if (!properties.isObject()) {
+            throw new IOException("Gravitino catalog response does not contain properties");
+        }
+        Map<String, String> values = new LinkedHashMap<>();
+        properties.fields().forEachRemaining(entry -> values.put(entry.getKey(), entry.getValue().asText()));
+        values.putIfAbsent("type", "paimon");
+        return Map.copyOf(values);
+    }
+
+    public void callback(TaskDescriptor descriptor, String status) throws IOException, InterruptedException {
+        Objects.requireNonNull(descriptor, "descriptor");
+        if (!"FINISHED".equals(status) && !"FAILED".equals(status)) {
+            throw new IllegalArgumentException("status must be FINISHED or FAILED");
+        }
+        String body = json.writeValueAsString(Map.of(
+                "queryId", descriptor.queryId(),
+                "attempt", descriptor.attempt(),
+                "eventId", UUID.randomUUID(),
+                "status", status,
+                "jobToken", descriptor.jobToken()));
+        HttpRequest request = HttpRequest.newBuilder(descriptor.callbackUrl())
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .build();
+        requireSuccess(httpClient.send(request, HttpResponse.BodyHandlers.ofString()), descriptor.callbackUrl());
+    }
+
+    private String get(URI url) throws IOException, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder(url).GET().build();
+        return requireSuccess(httpClient.send(request, HttpResponse.BodyHandlers.ofString()), url);
+    }
+
+    private static String requireSuccess(HttpResponse<String> response, URI url) throws IOException {
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            throw new IOException("HTTP " + response.statusCode() + " from " + url);
+        }
+        return response.body();
+    }
+
+    private static String trimTrailingSlash(String value) {
+        return value.endsWith("/") ? value.substring(0, value.length() - 1) : value;
+    }
+
+    public record TaskDescriptor(
+            UUID queryId,
+            int attempt,
+            String intent,
+            String sql,
+            String catalog,
+            String schema,
+            String gravitinoUrl,
+            String metalake,
+            String resultPath,
+            int maxRows,
+            URI callbackUrl,
+            String jobToken) {
+
+        public TaskDescriptor {
+            Objects.requireNonNull(queryId, "queryId");
+            if (attempt < 0) {
+                throw new IllegalArgumentException("attempt must not be negative");
+            }
+            requireText(intent, "intent");
+            requireText(sql, "sql");
+            requireText(catalog, "catalog");
+            requireText(schema, "schema");
+            requireText(gravitinoUrl, "gravitinoUrl");
+            requireText(metalake, "metalake");
+            requireText(resultPath, "resultPath");
+            if (maxRows < 1) {
+                throw new IllegalArgumentException("maxRows must be positive");
+            }
+            Objects.requireNonNull(callbackUrl, "callbackUrl");
+            requireText(jobToken, "jobToken");
+        }
+
+        private static void requireText(String value, String name) {
+            if (value == null || value.isBlank()) {
+                throw new IllegalArgumentException(name + " must not be blank");
+            }
+        }
+    }
+}

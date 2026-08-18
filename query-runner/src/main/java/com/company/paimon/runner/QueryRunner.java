@@ -1,0 +1,66 @@
+package com.company.paimon.runner;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.flink.table.api.EnvironmentSettings;
+import org.apache.flink.table.api.TableEnvironment;
+import org.apache.flink.table.api.TableResult;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.nio.file.Path;
+import java.util.Map;
+
+public final class QueryRunner {
+
+    private QueryRunner() {
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length != 1 || !args[0].startsWith("--descriptor-url=")) {
+            throw new IllegalArgumentException("Usage: QueryRunner --descriptor-url=<server-issued-url>");
+        }
+        run(URI.create(args[0].substring("--descriptor-url=".length())));
+    }
+
+    static void run(URI descriptorUrl) throws Exception {
+        ObjectMapper json = new ObjectMapper();
+        TaskDescriptorClient client = new TaskDescriptorClient(HttpClient.newHttpClient(), json);
+        TaskDescriptorClient.TaskDescriptor descriptor = client.fetch(descriptorUrl);
+        try {
+            if (!"PREVIEW".equals(descriptor.intent())) {
+                throw new IllegalArgumentException("Only PREVIEW descriptors are supported");
+            }
+            TableEnvironment tableEnvironment = TableEnvironment.create(EnvironmentSettings.inBatchMode());
+            registerCatalog(tableEnvironment, descriptor.catalog(), client.loadCatalogProperties(descriptor));
+            tableEnvironment.useCatalog(descriptor.catalog());
+            tableEnvironment.useDatabase(descriptor.schema());
+            TableResult result = tableEnvironment.executeSql(descriptor.sql());
+            new PreviewResultWriter(json).write(result, outputFile(descriptor.resultPath()), descriptor.maxRows());
+            client.callback(descriptor, "FINISHED");
+        } catch (Exception failure) {
+            try {
+                client.callback(descriptor, "FAILED");
+            } catch (Exception callbackFailure) {
+                failure.addSuppressed(callbackFailure);
+            }
+            throw failure;
+        }
+    }
+
+    private static Path outputFile(String resultPath) {
+        URI uri = URI.create(resultPath);
+        Path directory = uri.getScheme() == null ? Path.of(resultPath) : Path.of(uri);
+        return directory.resolve("data.json");
+    }
+
+    private static void registerCatalog(TableEnvironment tableEnvironment, String catalog, Map<String, String> properties) {
+        String entries = properties.entrySet().stream()
+                .map(entry -> "'" + escape(entry.getKey()) + "' = '" + escape(entry.getValue()) + "'")
+                .collect(java.util.stream.Collectors.joining(", "));
+        tableEnvironment.executeSql("CREATE CATALOG `" + catalog.replace("`", "``") + "` WITH (" + entries + ")");
+    }
+
+    private static String escape(String value) {
+        return value.replace("'", "''");
+    }
+}

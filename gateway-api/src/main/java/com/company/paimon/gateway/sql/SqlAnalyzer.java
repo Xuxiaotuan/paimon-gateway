@@ -2,8 +2,29 @@ package com.company.paimon.gateway.sql;
 
 import com.company.paimon.gateway.policy.TablePolicy;
 import net.sf.jsqlparser.JSQLParserException;
-import net.sf.jsqlparser.expression.ExpressionVisitorAdapter;
+import net.sf.jsqlparser.expression.BinaryExpression;
+import net.sf.jsqlparser.expression.DateValue;
+import net.sf.jsqlparser.expression.DoubleValue;
+import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.HexValue;
+import net.sf.jsqlparser.expression.JdbcNamedParameter;
+import net.sf.jsqlparser.expression.JdbcParameter;
 import net.sf.jsqlparser.expression.LongValue;
+import net.sf.jsqlparser.expression.Parenthesis;
+import net.sf.jsqlparser.expression.SignedExpression;
+import net.sf.jsqlparser.expression.StringValue;
+import net.sf.jsqlparser.expression.TimeValue;
+import net.sf.jsqlparser.expression.TimestampValue;
+import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
+import net.sf.jsqlparser.expression.operators.conditional.OrExpression;
+import net.sf.jsqlparser.expression.operators.relational.Between;
+import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
+import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
+import net.sf.jsqlparser.expression.operators.relational.GreaterThan;
+import net.sf.jsqlparser.expression.operators.relational.GreaterThanEquals;
+import net.sf.jsqlparser.expression.operators.relational.InExpression;
+import net.sf.jsqlparser.expression.operators.relational.MinorThan;
+import net.sf.jsqlparser.expression.operators.relational.MinorThanEquals;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.Statement;
@@ -228,22 +249,81 @@ public final class SqlAnalyzer {
         if (protectedTable.getAlias() != null) {
             matchingQualifiers.add(protectedTable.getAlias().getName().toLowerCase(Locale.ROOT));
         }
-        boolean[] hasMatchingPredicate = {false};
-        select.getPlainSelect().getWhere().accept(new ExpressionVisitorAdapter() {
-            @Override
-            public void visit(Column column) {
-                if (!column.getColumnName().equalsIgnoreCase(partitionKey)) {
-                    return;
-                }
-                if (column.getTable() == null || column.getTable().getName() == null) {
-                    hasMatchingPredicate[0] |= sourceTables.size() == 1;
-                    return;
-                }
-                String qualifier = column.getTable().getFullyQualifiedName().toLowerCase(Locale.ROOT);
-                hasMatchingPredicate[0] |= matchingQualifiers.contains(qualifier);
-            }
-        });
-        return hasMatchingPredicate[0];
+        return restrictsPartition(
+                select.getPlainSelect().getWhere(), partitionKey, matchingQualifiers, sourceTables.size() == 1);
+    }
+
+    private boolean restrictsPartition(
+            Expression expression,
+            String partitionKey,
+            Set<String> matchingQualifiers,
+            boolean unqualifiedAllowed) {
+        if (expression instanceof Parenthesis parenthesis) {
+            return restrictsPartition(
+                    parenthesis.getExpression(), partitionKey, matchingQualifiers, unqualifiedAllowed);
+        }
+        if (expression instanceof AndExpression and) {
+            return restrictsPartition(and.getLeftExpression(), partitionKey, matchingQualifiers, unqualifiedAllowed)
+                    || restrictsPartition(and.getRightExpression(), partitionKey, matchingQualifiers, unqualifiedAllowed);
+        }
+        if (expression instanceof OrExpression or) {
+            return restrictsPartition(or.getLeftExpression(), partitionKey, matchingQualifiers, unqualifiedAllowed)
+                    && restrictsPartition(or.getRightExpression(), partitionKey, matchingQualifiers, unqualifiedAllowed);
+        }
+        if (expression instanceof Between between && !between.isNot()) {
+            return isProtectedColumn(between.getLeftExpression(), partitionKey, matchingQualifiers, unqualifiedAllowed)
+                    && isBoundValue(between.getBetweenExpressionStart())
+                    && isBoundValue(between.getBetweenExpressionEnd());
+        }
+        if (expression instanceof InExpression in && !in.isNot()) {
+            return isProtectedColumn(in.getLeftExpression(), partitionKey, matchingQualifiers, unqualifiedAllowed)
+                    && in.getRightExpression() instanceof ExpressionList<?> values
+                    && !values.isEmpty()
+                    && values.stream().allMatch(this::isBoundValue);
+        }
+        if (expression instanceof EqualsTo
+                || expression instanceof GreaterThan
+                || expression instanceof GreaterThanEquals
+                || expression instanceof MinorThan
+                || expression instanceof MinorThanEquals) {
+            BinaryExpression comparison = (BinaryExpression) expression;
+            return isProtectedColumn(
+                            comparison.getLeftExpression(), partitionKey, matchingQualifiers, unqualifiedAllowed)
+                    && isBoundValue(comparison.getRightExpression())
+                    || isProtectedColumn(
+                            comparison.getRightExpression(), partitionKey, matchingQualifiers, unqualifiedAllowed)
+                    && isBoundValue(comparison.getLeftExpression());
+        }
+        return false;
+    }
+
+    private boolean isProtectedColumn(
+            Expression expression,
+            String partitionKey,
+            Set<String> matchingQualifiers,
+            boolean unqualifiedAllowed) {
+        if (!(expression instanceof Column column) || !column.getColumnName().equalsIgnoreCase(partitionKey)) {
+            return false;
+        }
+        if (column.getTable() == null || column.getTable().getName() == null) {
+            return unqualifiedAllowed;
+        }
+        return matchingQualifiers.contains(column.getTable().getFullyQualifiedName().toLowerCase(Locale.ROOT));
+    }
+
+    private boolean isBoundValue(Expression expression) {
+        if (expression instanceof SignedExpression signed) {
+            return isBoundValue(signed.getExpression());
+        }
+        return expression instanceof StringValue
+                || expression instanceof LongValue
+                || expression instanceof DoubleValue
+                || expression instanceof DateValue
+                || expression instanceof TimeValue
+                || expression instanceof TimestampValue
+                || expression instanceof HexValue
+                || expression instanceof JdbcParameter
+                || expression instanceof JdbcNamedParameter;
     }
 
     private List<Table> sourceTables(PlainSelect plainSelect) {

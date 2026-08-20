@@ -314,7 +314,7 @@ export function createQueryClient(fetcher: AuthenticatedFetch, absoluteFetcher: 
   ): Promise<QueryStatusResult> {
     return pollWithBackoff(
       (pollSignal) => status(queryId, pollSignal),
-      (result) => result.terminal,
+      (result) => result.terminal && (result.status !== 'FINISHED' || result.downloadable),
       signal,
       '任务状态轮询超时',
       onStatus,

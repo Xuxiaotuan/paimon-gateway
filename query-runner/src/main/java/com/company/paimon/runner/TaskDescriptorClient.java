@@ -46,32 +46,53 @@ public final class TaskDescriptorClient {
 
     public void callback(TaskDescriptor descriptor, String status) throws IOException, InterruptedException {
         Objects.requireNonNull(descriptor, "descriptor");
-        callback(descriptor.callbackUrl(), descriptor.queryId(), descriptor.attempt(), descriptor.jobToken(), status, null, null);
+        callback(descriptor.callbackUrl(), descriptor.queryId(), descriptor.attempt(), descriptor.jobToken(), status,
+                null, null, UUID.randomUUID());
     }
 
     public void callback(TaskDescriptor descriptor, String status, URI resultPath, String resultFormat)
             throws IOException, InterruptedException {
         Objects.requireNonNull(descriptor, "descriptor");
-        callback(descriptor.callbackUrl(), descriptor.queryId(), descriptor.attempt(), descriptor.jobToken(), status,
-                Objects.requireNonNull(resultPath, "resultPath"), requireText(resultFormat, "resultFormat"));
+        UUID eventId = UUID.randomUUID();
+        IOException lastFailure = null;
+        for (int deliveryAttempt = 1; deliveryAttempt <= 3; deliveryAttempt++) {
+            try {
+                callback(descriptor.callbackUrl(), descriptor.queryId(), descriptor.attempt(), descriptor.jobToken(),
+                        status, Objects.requireNonNull(resultPath, "resultPath"),
+                        requireText(resultFormat, "resultFormat"), eventId);
+                return;
+            } catch (CallbackRejectedException failure) {
+                lastFailure = failure;
+                if (!failure.isTransient() || deliveryAttempt == 3) {
+                    throw failure;
+                }
+            } catch (IOException failure) {
+                lastFailure = failure;
+                if (deliveryAttempt == 3) {
+                    throw failure;
+                }
+            }
+            Thread.sleep(100L * deliveryAttempt);
+        }
+        throw lastFailure;
     }
 
     public void callback(
             URI callbackUrl, UUID queryId, int attempt, String jobToken, String status)
             throws IOException, InterruptedException {
-        callback(callbackUrl, queryId, attempt, jobToken, status, null, null);
+        callback(callbackUrl, queryId, attempt, jobToken, status, null, null, UUID.randomUUID());
     }
 
     private void callback(
             URI callbackUrl, UUID queryId, int attempt, String jobToken, String status,
-            URI resultPath, String resultFormat) throws IOException, InterruptedException {
+            URI resultPath, String resultFormat, UUID eventId) throws IOException, InterruptedException {
         if (!"RUNNING".equals(status) && !"FINISHED".equals(status) && !"FAILED".equals(status)) {
             throw new IllegalArgumentException("status must be RUNNING, FINISHED or FAILED");
         }
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("queryId", Objects.requireNonNull(queryId, "queryId"));
         payload.put("attempt", attempt);
-        payload.put("eventId", UUID.randomUUID());
+        payload.put("eventId", Objects.requireNonNull(eventId, "eventId"));
         payload.put("status", status);
         payload.put("jobToken", requireText(jobToken, "jobToken"));
         if (resultPath != null) {
@@ -83,7 +104,10 @@ public final class TaskDescriptorClient {
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
-        requireSuccess(httpClient.send(request, HttpResponse.BodyHandlers.ofString()), callbackUrl);
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            throw new CallbackRejectedException(response.statusCode(), callbackUrl);
+        }
     }
 
     private String get(URI url, String jobToken) throws IOException, InterruptedException {
@@ -99,6 +123,19 @@ public final class TaskDescriptorClient {
             throw new IOException("HTTP " + response.statusCode() + " from " + url);
         }
         return response.body();
+    }
+
+    public static final class CallbackRejectedException extends IOException {
+        private final int statusCode;
+
+        private CallbackRejectedException(int statusCode, URI url) {
+            super("HTTP " + statusCode + " from " + url);
+            this.statusCode = statusCode;
+        }
+
+        public boolean isTransient() {
+            return statusCode == 408 || statusCode == 429 || statusCode >= 500;
+        }
     }
 
     private static String trimTrailingSlash(String value) {

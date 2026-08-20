@@ -87,7 +87,8 @@ class PaimonRuntimeMetadataServiceTest {
         jdbc = new JdbcTemplate(dataSource);
         clock = new MutableClock(Instant.parse("2026-08-20T04:00:00Z"));
         policies = new TablePolicyService(jdbc, json, clock);
-        jobs = new JdbcQueryJobStore(jdbc, new DataSourceTransactionManager(dataSource));
+        DataSourceTransactionManager transactionManager = new DataSourceTransactionManager(dataSource);
+        jobs = new JdbcQueryJobStore(jdbc, transactionManager);
         results = new JdbcQueryResultRepository(jdbc);
         resultPaths = new ResultPathFactory(resultRoot.toUri());
         flink = new RecordingFlinkJobGateway();
@@ -108,7 +109,8 @@ class PaimonRuntimeMetadataServiceTest {
                         "http://gravitino.test", "metalake-a", 37,
                         "http://gateway.test/internal/query-events"),
                 resultAccess,
-                new QueryAuditService(jdbc, clock));
+                new QueryAuditService(jdbc, clock),
+                transactionManager);
         service = newService();
     }
 
@@ -365,19 +367,19 @@ class PaimonRuntimeMetadataServiceTest {
     }
 
     @Test
-    void missingFinishedPublicationGetsBriefGraceThenRotates() {
+    void failedFinishedPublicationKeepsThePendingReservation() {
         authorize(TENANT_A, "sales", "reporting", "orders", true, false);
         PaimonRuntimeMetadataService.MetadataResult finished = fetch("snapshots");
-        finishWithoutPublication(finished);
+        failFinishedPublication(finished);
 
         PaimonRuntimeMetadataService.MetadataResult duringGrace = fetch("snapshots");
         clock.advance(Duration.ofSeconds(5));
-        PaimonRuntimeMetadataService.MetadataResult replacement = fetch("snapshots");
+        PaimonRuntimeMetadataService.MetadataResult stillPending = fetch("snapshots");
 
         assertThat(duringGrace.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
         assertThat(duringGrace.queryId()).isEqualTo(finished.queryId());
-        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
-        assertThat(flink.submissions()).hasSize(2);
+        assertThat(stillPending.queryId()).isEqualTo(finished.queryId());
+        assertThat(flink.submissions()).hasSize(1);
     }
 
     @Test
@@ -424,19 +426,19 @@ class PaimonRuntimeMetadataServiceTest {
     }
 
     @Test
-    void missingFinishedPublicationRecoversAfterServiceRestart() {
+    void failedFinishedPublicationRemainsPendingAfterServiceRestart() {
         authorize(TENANT_A, "sales", "reporting", "orders", true, false);
         PaimonRuntimeMetadataService.MetadataResult finished = fetch("schemas");
-        finishWithoutPublication(finished);
+        failFinishedPublication(finished);
         clock.advance(Duration.ofSeconds(5));
 
         PaimonRuntimeMetadataService restarted = newService();
-        PaimonRuntimeMetadataService.MetadataResult replacement = restarted.fetch(
+        PaimonRuntimeMetadataService.MetadataResult stillPending = restarted.fetch(
                 TENANT_A, "sales", "reporting", "orders", "schemas");
 
-        assertThat(replacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
-        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
-        assertThat(flink.submissions()).hasSize(2);
+        assertThat(stillPending.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(stillPending.queryId()).isEqualTo(finished.queryId());
+        assertThat(flink.submissions()).hasSize(1);
     }
 
     @Test
@@ -746,13 +748,18 @@ class PaimonRuntimeMetadataServiceTest {
         }
     }
 
-    private void finishWithoutPublication(PaimonRuntimeMetadataService.MetadataResult pending) {
+    private void failFinishedPublication(PaimonRuntimeMetadataService.MetadataResult pending) {
         QueryJob submitted = jobs.find(pending.queryId(), 0);
         String token = submissions.jobToken(submitted);
         submissions.applyCallback(new QueryCallback(
                 submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.RUNNING, token));
-        submissions.applyCallback(new QueryCallback(
-                submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.FINISHED, token));
+        Path missing = resultOutput(pending);
+        assertThatThrownBy(() -> submissions.applyCallback(new QueryCallback(
+                submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.FINISHED,
+                token, missing.toUri(), "JSON")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("output must match the issued result URI contract");
+        assertThat(jobs.find(submitted.queryId(), submitted.attempt()).status()).isEqualTo(QueryStatus.RUNNING);
     }
 
     private void clean(PaimonRuntimeMetadataService.MetadataResult finished) {

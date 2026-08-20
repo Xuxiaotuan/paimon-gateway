@@ -198,7 +198,7 @@ class QuerySubmissionServiceTest {
     }
 
     @Test
-    void duplicateFinishedCallbackDoesNotCreateSecondResult() {
+    void duplicateTerminalCallbackIsIdempotent() {
         QueryJob submitted = service.submit(submission("key-1"));
         service.applyCallback(new QueryCallback(
                 submitted.queryId(),
@@ -210,7 +210,7 @@ class QuerySubmissionServiceTest {
                 submitted.queryId(),
                 submitted.attempt(),
                 java.util.UUID.randomUUID(),
-                FINISHED,
+                QueryStatus.FAILED,
                 service.jobToken(submitted));
 
         QueryJobTransitionResult first = service.applyCallback(finished);
@@ -218,23 +218,24 @@ class QuerySubmissionServiceTest {
 
         assertThat(first.applied()).isTrue();
         assertThat(duplicate.applied()).isFalse();
-        assertThat(duplicate.job().status()).isEqualTo(FINISHED);
-        assertThat(store.find(submitted.queryId(), submitted.attempt()).status()).isEqualTo(FINISHED);
+        assertThat(duplicate.job().status()).isEqualTo(QueryStatus.FAILED);
+        assertThat(store.find(submitted.queryId(), submitted.attempt()).status()).isEqualTo(QueryStatus.FAILED);
     }
 
     @Test
-    void terminalCallbackAtomicallyBridgesAConsumedRunningCallback() {
+    void failedCallbackAtomicallyBridgesAConsumedRunningCallback() {
         QueryJob submitted = service.submit(submission("lost-running-callback"));
         QueryCallback finished = new QueryCallback(
-                submitted.queryId(), submitted.attempt(), UUID.randomUUID(), FINISHED, service.jobToken(submitted));
+                submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.FAILED,
+                service.jobToken(submitted));
 
         QueryJobTransitionResult result = service.applyCallback(finished);
         QueryJobTransitionResult replay = service.applyCallback(finished);
 
         assertThat(result.applied()).isTrue();
-        assertThat(result.job().status()).isEqualTo(FINISHED);
+        assertThat(result.job().status()).isEqualTo(QueryStatus.FAILED);
         assertThat(replay.applied()).isFalse();
-        assertThat(store.find(submitted.queryId(), submitted.attempt()).status()).isEqualTo(FINISHED);
+        assertThat(store.find(submitted.queryId(), submitted.attempt()).status()).isEqualTo(QueryStatus.FAILED);
     }
 
     @Test

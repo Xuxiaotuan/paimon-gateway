@@ -23,8 +23,13 @@ public record QueryCallback(
         if (jobToken == null || jobToken.isBlank()) {
             throw new IllegalArgumentException("jobToken must not be blank");
         }
-        if ((resultPath == null) != (resultFormat == null || resultFormat.isBlank())) {
-            throw new IllegalArgumentException("resultPath and resultFormat must be provided together");
+        boolean hasResultPath = resultPath != null;
+        boolean hasResultFormat = resultFormat != null && !resultFormat.isBlank();
+        if (status == QueryStatus.FINISHED && (!hasResultPath || !hasResultFormat)) {
+            throw new IllegalArgumentException("FINISHED callback requires resultPath and resultFormat");
+        }
+        if (status != QueryStatus.FINISHED && (hasResultPath || resultFormat != null)) {
+            throw new IllegalArgumentException("Only FINISHED callbacks may include resultPath and resultFormat");
         }
     }
 

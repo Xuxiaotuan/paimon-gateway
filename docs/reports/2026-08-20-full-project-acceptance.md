@@ -43,10 +43,10 @@ The entrypoint also scans runtime source and deployment files for committed priv
 
 | Tier | Command or boundary | Result | What the result supports |
 |---|---|---:|---|
-| Gateway unit/integration | `mvn -f gateway-api/pom.xml clean verify` | 194/194 tests passed; 0 failed, 0 errors, 0 skipped | Java 17 compilation, H2 PostgreSQL-mode migrations V1–V11, controller/store/state-machine/policy/audit/result/Flink-adapter behavior covered by the Gateway suite |
-| QueryRunner unit | `mvn -f query-runner/pom.xml clean verify` | 10/10 tests passed; 0 failed, 0 errors, 0 skipped | Java 17 compilation, Preview/Export writers, runtime metadata execution, callback failure ordering |
+| Gateway unit/integration | `mvn -f gateway-api/pom.xml clean verify` | 208/208 tests passed; 0 failed, 0 errors, 0 skipped | Java 17 compilation, H2 PostgreSQL-mode migrations V1–V11, callback/result transaction rollback, partition-predicate enforcement, download integrity, controller/store/state-machine/policy/audit/result/Flink-adapter behavior |
+| QueryRunner unit | `mvn -f query-runner/pom.xml clean verify` | 18/18 tests passed; 0 failed, 0 errors, 0 skipped | Java 17 compilation, typed Parquet/Preview writers, runtime metadata execution, stable callback replay and failure ordering |
 | Vertical acceptance | `mvn -f gateway-api/pom.xml verify -Dtest=FullProjectAcceptanceIT` | 1/1 scenario passed | The full locally testable HTTP/persistence flow described below |
-| Web unit/component | `npm --prefix web test -- --run` | 11 files, 111/111 tests passed | Authentication, routing, metadata, SQL workbench, job, policy, audit, and dashboard client behavior |
+| Web unit/component | `npm --prefix web test -- --run` | 11 files, 116/116 tests passed | Authentication, routing, metadata, SQL workbench result-publication races, job, policy, audit, and dashboard client behavior |
 | Web build | `npm --prefix web run build` | 68 modules transformed; production bundle built | TypeScript checking and Vite production bundling |
 | Web production dependencies | `npm --prefix web --registry=https://registry.npmjs.org audit --omit=dev` | 0 vulnerabilities reported | npm production dependency advisory result at execution time; it is not a source-code or container scan |
 | Deployment static | `infra/scripts/verify-deployment.sh` | passed | Compose rendering, Kustomize rendering, required mounts/security settings, secret-reference and proxy constraints; no cluster apply |

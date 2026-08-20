@@ -112,8 +112,11 @@ public final class ResultAccessService {
                 throw new SecurityException("Download URL has expired");
             }
             ResultRecord result = current(UUID.fromString(fields[0]), Integer.parseInt(fields[1]));
-            Path output = Path.of(result.resultUri());
-            if (!Files.isRegularFile(output)) {
+            Path output = validatedStoredOutput(result);
+            if (Files.size(output) != result.size()
+                    || !MessageDigest.isEqual(
+                            sha256(output).getBytes(StandardCharsets.UTF_8),
+                            result.checksum().getBytes(StandardCharsets.UTF_8))) {
                 throw new IllegalStateException("Result is unavailable");
             }
             return new ValidatedDownload(
@@ -125,6 +128,8 @@ public final class ResultAccessService {
                     result.size());
         } catch (SecurityException | IllegalStateException failure) {
             throw failure;
+        } catch (IOException failure) {
+            throw new IllegalStateException("Result is unavailable", failure);
         } catch (IllegalArgumentException failure) {
             throw invalidUrl();
         }
@@ -194,6 +199,45 @@ public final class ResultAccessService {
             throw new IllegalArgumentException("output must match the issued result URI contract");
         }
         return normalizedOutput;
+    }
+
+    private Path validatedStoredOutput(ResultRecord result) {
+        URI resultUri = result.resultUri();
+        if (!"file".equals(resultUri.getScheme())) {
+            throw new IllegalStateException("Result is unavailable");
+        }
+        Path base = Path.of(resultPaths.baseUri()).toAbsolutePath().normalize();
+        Path expected = Path.of(URI.create(resultPaths.resultPath(
+                        result.tenantId(), result.queryId(), result.attempt())))
+                .resolve(storedFileName(result.format()))
+                .toAbsolutePath()
+                .normalize();
+        Path output = Path.of(resultUri).toAbsolutePath().normalize();
+        if (!output.equals(expected) || !output.startsWith(base) || hasSymbolicLinkBelow(base, output)
+                || !Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalStateException("Result is unavailable");
+        }
+        return output;
+    }
+
+    private static boolean hasSymbolicLinkBelow(Path base, Path output) {
+        Path current = base;
+        for (Path component : base.relativize(output)) {
+            current = current.resolve(component);
+            if (Files.isSymbolicLink(current)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String storedFileName(String format) {
+        return switch (format) {
+            case "CSV" -> "data.csv";
+            case "PARQUET" -> "data.parquet";
+            case "JSON" -> "data.json";
+            default -> throw new IllegalStateException("Result is unavailable");
+        };
     }
 
     private static String fileName(String intent, String format) {

@@ -171,6 +171,207 @@ describe('SqlWorkbenchView', () => {
     expect(completedStatusSignal?.aborted).toBe(false)
   })
 
+  it('waits for a FINISHED preview to become downloadable before requesting a grant', async () => {
+    let statusCalls = 0
+    let grantCalls = 0
+    const signedUrl = `${window.location.origin}/api/query-results/download?token=published-preview`
+    await renderReady(async (input) => {
+      const url = urlOf(input)
+      if (url === '/api/queries') return jsonResponse(202, { queryId: 'query-publishing-preview' })
+      if (url.includes('/query-publishing-preview/status?attempt=0')) {
+        statusCalls += 1
+        return jsonResponse(200, {
+          queryId: 'query-publishing-preview', attempt: 0, status: 'FINISHED', terminal: true,
+          downloadable: statusCalls > 1, updatedAt: '2026-08-20T01:00:00Z',
+        })
+      }
+      if (url.includes('/query-publishing-preview/download?attempt=0')) {
+        grantCalls += 1
+        return jsonResponse(200, { downloadUrl: signedUrl, expiresAt: '2026-08-20T01:10:00Z' })
+      }
+      if (url === signedUrl) {
+        return jsonResponse(200, {
+          columns: ['value'], types: ['STRING'], rows: [['published-preview']], truncated: false,
+        })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.useFakeTimers()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+    await vi.advanceTimersByTimeAsync(0)
+    await flushUi()
+    expect(statusCalls).toBe(1)
+    expect(grantCalls).toBe(0)
+
+    await vi.advanceTimersByTimeAsync(1_000)
+    await flushUi()
+    expect(statusCalls).toBe(2)
+    expect(grantCalls).toBe(1)
+    expect(screen.getByText('published-preview')).not.toBeNull()
+  })
+
+  it('waits for a FINISHED export to become downloadable before requesting a grant', async () => {
+    let statusCalls = 0
+    let grantCalls = 0
+    const signedUrl = `${window.location.origin}/api/query-results/download?token=published-export`
+    const objectUrlCreated = deferred<void>()
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      value: vi.fn(() => {
+        objectUrlCreated.resolve()
+        return 'blob:http://localhost/published-export'
+      }),
+    })
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() })
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+    const view = await renderReady(async (input) => {
+      const url = urlOf(input)
+      if (url === '/api/queries') return jsonResponse(202, { queryId: 'query-publishing-export' })
+      if (url.includes('/query-publishing-export/status?attempt=0')) {
+        statusCalls += 1
+        return jsonResponse(200, {
+          queryId: 'query-publishing-export', attempt: 0, status: 'FINISHED', terminal: true,
+          downloadable: statusCalls > 1, updatedAt: '2026-08-20T01:00:00Z',
+        })
+      }
+      if (url.includes('/query-publishing-export/download?attempt=0')) {
+        grantCalls += 1
+        return jsonResponse(200, { downloadUrl: signedUrl, expiresAt: '2026-08-20T01:10:00Z' })
+      }
+      if (url === signedUrl) return new Response('export', { status: 200 })
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.useFakeTimers()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+    await vi.advanceTimersByTimeAsync(0)
+    await flushUi()
+    expect(statusCalls).toBe(1)
+    expect(grantCalls).toBe(0)
+
+    await vi.advanceTimersByTimeAsync(1_000)
+    await objectUrlCreated.promise
+    await flushUi()
+    expect(statusCalls).toBe(2)
+    expect(grantCalls).toBe(1)
+    view.unmount()
+  })
+
+  it('abandons an older query while its FINISHED result is still publishing', async () => {
+    let submissions = 0
+    let oldStatusCalls = 0
+    const newSignedUrl = `${window.location.origin}/api/query-results/download?token=new-after-publishing`
+    await renderReady(async (input) => {
+      const url = urlOf(input)
+      if (url === '/api/queries') {
+        submissions += 1
+        return jsonResponse(202, { queryId: submissions === 1 ? 'old-publishing' : 'new-ready' })
+      }
+      if (url.includes('/old-publishing/status?attempt=0')) {
+        oldStatusCalls += 1
+        return jsonResponse(200, {
+          queryId: 'old-publishing', attempt: 0, status: 'FINISHED', terminal: true,
+          downloadable: false, updatedAt: '2026-08-20T01:00:00Z',
+        })
+      }
+      if (url.includes('/old-publishing/download?attempt=0')) {
+        throw new Error('stale query requested a download grant')
+      }
+      if (url.includes('/new-ready/status?attempt=0')) {
+        return jsonResponse(200, {
+          queryId: 'new-ready', attempt: 0, status: 'FINISHED', terminal: true,
+          downloadable: true, updatedAt: '2026-08-20T01:00:00Z',
+        })
+      }
+      if (url.includes('/new-ready/download?attempt=0')) {
+        return jsonResponse(200, { downloadUrl: newSignedUrl, expiresAt: '2026-08-20T01:10:00Z' })
+      }
+      if (url === newSignedUrl) {
+        return jsonResponse(200, {
+          columns: ['value'], types: ['STRING'], rows: [['new-ready-result']], truncated: false,
+        })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.useFakeTimers()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+    await vi.advanceTimersByTimeAsync(0)
+    await flushUi()
+    expect(oldStatusCalls).toBe(1)
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+    await vi.advanceTimersByTimeAsync(0)
+    await flushUi()
+    expect(screen.getByText('new-ready-result')).not.toBeNull()
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(oldStatusCalls).toBe(1)
+    expect(fetchMock.mock.calls.some(([input]) => urlOf(input).includes('/old-publishing/download'))).toBe(false)
+  })
+
+  it('stops a FINISHED publication wait when the view unmounts', async () => {
+    let statusCalls = 0
+    let statusSignal: AbortSignal | undefined
+    const view = await renderReady(async (input, init) => {
+      const url = urlOf(input)
+      if (url === '/api/queries') return jsonResponse(202, { queryId: 'query-unmount-publishing' })
+      if (url.includes('/query-unmount-publishing/status?attempt=0')) {
+        statusCalls += 1
+        statusSignal = init?.signal ?? undefined
+        return jsonResponse(200, {
+          queryId: 'query-unmount-publishing', attempt: 0, status: 'FINISHED', terminal: true,
+          downloadable: false, updatedAt: '2026-08-20T01:00:00Z',
+        })
+      }
+      if (url.includes('/query-unmount-publishing/download?attempt=0')) {
+        throw new Error('unmounted query requested a download grant')
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.useFakeTimers()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+    await vi.advanceTimersByTimeAsync(0)
+    await flushUi()
+    expect(statusCalls).toBe(1)
+
+    view.unmount()
+    expect(statusSignal?.aborted).toBe(true)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(statusCalls).toBe(1)
+    expect(fetchMock.mock.calls.some(([input]) => urlOf(input).includes('/query-unmount-publishing/download'))).toBe(false)
+  })
+
+  it('times out while a FINISHED result remains unpublished', async () => {
+    let statusCalls = 0
+    await renderReady(async (input) => {
+      const url = urlOf(input)
+      if (url === '/api/queries') return jsonResponse(202, { queryId: 'query-publishing-timeout' })
+      if (url.includes('/query-publishing-timeout/status?attempt=0')) {
+        statusCalls += 1
+        return jsonResponse(200, {
+          queryId: 'query-publishing-timeout', attempt: 0, status: 'FINISHED', terminal: true,
+          downloadable: false, updatedAt: '2026-08-20T01:00:00Z',
+        })
+      }
+      if (url.includes('/query-publishing-timeout/download?attempt=0')) {
+        throw new Error('timed out query requested a download grant')
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.useFakeTimers()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+    await vi.advanceTimersByTimeAsync(300_001)
+    await flushUi()
+
+    expect(statusCalls).toBeGreaterThan(1)
+    expect(screen.getByRole('alert').textContent).toContain('任务状态轮询超时')
+    expect(fetchMock.mock.calls.some(([input]) => urlOf(input).includes('/query-publishing-timeout/download'))).toBe(false)
+  })
+
   it('does not let an older query response overwrite a newer result', async () => {
     const staleStatus = deferred<Response>()
     let submissions = 0

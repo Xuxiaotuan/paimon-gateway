@@ -177,6 +177,80 @@ class JdbcResultAccessServiceTest {
     }
 
     @Test
+    void downloadRejectsContentMutationWithSameSize() throws Exception {
+        QueryJob job = finishedJob();
+        Path output = output(job, "data.csv");
+        Files.createDirectories(output.getParent());
+        Files.writeString(output, "id\n1\n");
+        ResultAccessService access = service();
+        access.recordCompleted(job, output.toUri(), "CSV");
+        ResultAccessService.DownloadGrant grant = access.authorizeDownload(
+                job.queryId(), job.attempt(), job.tenantId(), job.requesterId());
+
+        Files.writeString(output, "id\n2\n");
+
+        assertThatThrownBy(() -> access.download(grant.url()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Result is unavailable");
+    }
+
+    @Test
+    void downloadRejectsTruncatedOrReplacedFile() throws Exception {
+        QueryJob job = finishedJob();
+        Path output = output(job, "data.csv");
+        Files.createDirectories(output.getParent());
+        Files.writeString(output, "id\n1\n");
+        ResultAccessService access = service();
+        access.recordCompleted(job, output.toUri(), "CSV");
+        ResultAccessService.DownloadGrant grant = access.authorizeDownload(
+                job.queryId(), job.attempt(), job.tenantId(), job.requesterId());
+
+        Files.delete(output);
+        Files.writeString(output, "x");
+
+        assertThatThrownBy(() -> access.download(grant.url()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Result is unavailable");
+    }
+
+    @Test
+    void downloadRejectsSymlinkReplacement() throws Exception {
+        QueryJob job = finishedJob();
+        Path output = output(job, "data.csv");
+        Files.createDirectories(output.getParent());
+        Files.writeString(output, "id\n1\n");
+        ResultAccessService access = service();
+        access.recordCompleted(job, output.toUri(), "CSV");
+        ResultAccessService.DownloadGrant grant = access.authorizeDownload(
+                job.queryId(), job.attempt(), job.tenantId(), job.requesterId());
+        Path replacement = resultRoot.resolve("replacement.csv");
+        Files.writeString(replacement, "id\n1\n");
+        Files.delete(output);
+        Files.createSymbolicLink(output, replacement);
+
+        assertThatThrownBy(() -> access.download(grant.url()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Result is unavailable");
+    }
+
+    @Test
+    void downloadRejectsStoredPathOutsideIssuedResultContract() throws Exception {
+        QueryJob job = finishedJob();
+        Path outside = Files.createTempFile(resultRoot.getParent(), "outside-result-", ".csv");
+        Files.writeString(outside, "id\n1\n");
+        new JdbcQueryResultRepository(new JdbcTemplate(dataSource)).save(new QueryResultRepository.ResultRecord(
+                job.queryId(), job.attempt(), job.tenantId(), job.requesterId(), "CSV", outside.toUri(),
+                Files.size(outside), "0".repeat(64), NOW.plus(Duration.ofMinutes(5)), NOW));
+        ResultAccessService access = service();
+        ResultAccessService.DownloadGrant grant = access.authorizeDownload(
+                job.queryId(), job.attempt(), job.tenantId(), job.requesterId());
+
+        assertThatThrownBy(() -> access.download(grant.url()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Result is unavailable");
+    }
+
+    @Test
     void batchCurrentResultLookupUsesOneParameterizedQuery() {
         UUID active = UUID.randomUUID();
         UUID expired = UUID.randomUUID();

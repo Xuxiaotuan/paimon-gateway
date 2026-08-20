@@ -23,10 +23,10 @@
 
 `infra/e2e/full-stack-smoke.sh` 是统一入口。2026-08-20 验收记录为：
 
-- Gateway 194/194；
-- QueryRunner 10/10；
+- Gateway 208/208；
+- QueryRunner 18/18；
 - `FullProjectAcceptanceIT` 1/1，Flyway V1–V11 在 H2 PostgreSQL mode 完成；
-- Web 11 个测试文件、111/111，生产构建通过；
+- Web 11 个测试文件、116/116，生产构建通过；
 - npm production audit 0 vulnerabilities；
 - 部署静态验证、Live 负向门禁、Bash 语法、JAR 内容、Secret/Token/本机路径和 `git diff --check` 通过。
 

@@ -112,10 +112,10 @@ class QueryControllerMvcTest {
         postCallback(queryId, UUID.randomUUID(), "RUNNING", submission.jobToken()).andExpect(status().isOk());
         UUID finishedEvent = UUID.randomUUID();
 
-        postCallback(queryId, finishedEvent, "FINISHED", submission.jobToken())
+        postCallback(queryId, finishedEvent, "FAILED", submission.jobToken())
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.applied").value(true));
-        postCallback(queryId, finishedEvent, "FINISHED", submission.jobToken())
+        postCallback(queryId, finishedEvent, "FAILED", submission.jobToken())
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.applied").value(false));
     }
@@ -129,10 +129,10 @@ class QueryControllerMvcTest {
         String token = flink.submissions.get(0).jobToken();
         UUID finishedEvent = UUID.randomUUID();
 
-        postCallback(queryId, finishedEvent, "FINISHED", token)
+        postCallback(queryId, finishedEvent, "FAILED", token)
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.applied").value(true));
-        postCallback(queryId, finishedEvent, "FINISHED", token)
+        postCallback(queryId, finishedEvent, "FAILED", token)
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.applied").value(false));
         postCallback(queryId, UUID.randomUUID(), "RUNNING", token)

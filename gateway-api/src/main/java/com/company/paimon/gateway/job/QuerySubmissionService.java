@@ -6,6 +6,9 @@ import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.result.ResultAccessService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -33,6 +36,7 @@ public final class QuerySubmissionService {
     private final ResultAccessService resultAccess;
     private final SubmissionAudit submissionAudit;
     private final CallbackAudit callbackAudit;
+    private final TransactionOperations callbackTransactions;
 
     public QuerySubmissionService(
             QueryJobStore store,
@@ -63,6 +67,7 @@ public final class QuerySubmissionService {
         };
         this.callbackAudit = (job, callback, applied) -> {
         };
+        this.callbackTransactions = TransactionOperations.withoutTransaction();
     }
 
     public QuerySubmissionService(
@@ -86,6 +91,7 @@ public final class QuerySubmissionService {
         };
         this.callbackAudit = (job, callback, applied) -> {
         };
+        this.callbackTransactions = TransactionOperations.withoutTransaction();
     }
 
     public QuerySubmissionService(
@@ -109,6 +115,33 @@ public final class QuerySubmissionService {
         QueryAuditService requiredAudit = Objects.requireNonNull(audit, "audit");
         this.submissionAudit = requiredAudit::recordSubmitted;
         this.callbackAudit = requiredAudit::recordCallback;
+        this.callbackTransactions = TransactionOperations.withoutTransaction();
+    }
+
+    public QuerySubmissionService(
+            QueryJobStore store,
+            FlinkJobGateway flinkJobGateway,
+            ResultPathFactory resultPaths,
+            JobTokenService jobTokens,
+            Clock clock,
+            RuntimeDescriptorSettings runtimeDescriptorSettings,
+            ResultAccessService resultAccess,
+            QueryAuditService audit,
+            PlatformTransactionManager transactionManager) {
+        this.store = Objects.requireNonNull(store, "store");
+        this.stateMachine = new QueryJobStateMachine();
+        this.transitions = new QueryJobTransitionService(store, stateMachine, clock);
+        this.flinkJobGateway = Objects.requireNonNull(flinkJobGateway, "flinkJobGateway");
+        this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
+        this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
+        this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
+        QueryAuditService requiredAudit = Objects.requireNonNull(audit, "audit");
+        this.submissionAudit = requiredAudit::recordSubmitted;
+        this.callbackAudit = requiredAudit::recordCallback;
+        this.callbackTransactions = new TransactionTemplate(
+                Objects.requireNonNull(transactionManager, "transactionManager"));
     }
 
     public QueryJob submit(QuerySubmission submission) {
@@ -167,6 +200,12 @@ public final class QuerySubmissionService {
 
     public QueryJobTransitionResult applyCallback(QueryCallback callback) {
         Objects.requireNonNull(callback, "callback");
+        return Objects.requireNonNull(
+                callbackTransactions.execute(status -> applyCallbackWithinTransaction(callback)),
+                "callback transaction result");
+    }
+
+    private QueryJobTransitionResult applyCallbackWithinTransaction(QueryCallback callback) {
         QueryJob job = store.find(callback.queryId(), callback.attempt());
         if (!jobTokens.verifies(job, callback.jobToken())) {
             throw new SecurityException("Invalid job token");
@@ -177,7 +216,7 @@ public final class QuerySubmissionService {
                 : transitions.transition(new QueryJobTransition(
                         callback.queryId(), callback.attempt(), callback.eventId(), job.status(), callback.status()));
         callbackAudit.record(result.job(), callback, result.applied());
-        if (callback.status() == QueryStatus.FINISHED && callback.resultPath() != null) {
+        if (callback.status() == QueryStatus.FINISHED && result.job().status() == QueryStatus.FINISHED) {
             if (resultAccess == null) {
                 throw new IllegalStateException("Result access service is not configured");
             }

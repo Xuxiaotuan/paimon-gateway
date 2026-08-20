@@ -173,6 +173,77 @@ class SqlAnalyzerTest {
     }
 
     @Test
+    void rejectsPartitionPredicateWithTautologicalOrBypass() {
+        SqlAnalysis analysis = analyzer.analyze(
+                "SELECT id FROM catalog.sales.orders WHERE dt = '2026-08-20' OR 1 = 1",
+                QueryIntent.EXPORT,
+                List.of(new TablePolicy("catalog.sales.orders", true, true, true, List.of("dt"))));
+
+        assertThat(analysis.allowed()).isFalse();
+        assertThat(analysis.rejectionReasons())
+                .contains("Table catalog.sales.orders requires a predicate on partition key dt");
+    }
+
+    @Test
+    void rejectsPartitionKeySelfComparison() {
+        SqlAnalysis analysis = analyzer.analyze(
+                "SELECT id FROM catalog.sales.orders WHERE dt = dt",
+                QueryIntent.EXPORT,
+                List.of(new TablePolicy("catalog.sales.orders", true, true, true, List.of("dt"))));
+
+        assertThat(analysis.allowed()).isFalse();
+    }
+
+    @Test
+    void allowsConservativePartitionEqualityRangeAndInPredicates() {
+        TablePolicy protectedTable = new TablePolicy(
+                "catalog.sales.orders", true, true, true, List.of("dt"));
+
+        assertThat(analyzer.analyze(
+                "SELECT id FROM catalog.sales.orders WHERE dt = '2026-08-20'",
+                QueryIntent.EXPORT, List.of(protectedTable)).allowed()).isTrue();
+        assertThat(analyzer.analyze(
+                "SELECT id FROM catalog.sales.orders WHERE dt >= '2026-08-01' AND dt < '2026-09-01'",
+                QueryIntent.EXPORT, List.of(protectedTable)).allowed()).isTrue();
+        assertThat(analyzer.analyze(
+                "SELECT id FROM catalog.sales.orders WHERE dt IN ('2026-08-19', '2026-08-20')",
+                QueryIntent.EXPORT, List.of(protectedTable)).allowed()).isTrue();
+    }
+
+    @Test
+    void allowsQualifiedAliasPartitionRange() {
+        SqlAnalysis analysis = analyzer.analyze(
+                "SELECT o.id FROM catalog.sales.orders o WHERE o.dt BETWEEN '2026-08-01' AND '2026-08-31'",
+                QueryIntent.EXPORT,
+                List.of(new TablePolicy("catalog.sales.orders", true, true, true, List.of("dt"))));
+
+        assertThat(analysis.allowed()).isTrue();
+    }
+
+    @Test
+    void allowsOrOnlyWhenEveryBranchRestrictsTheQualifiedPartition() {
+        SqlAnalysis analysis = analyzer.analyze(
+                "SELECT o.id FROM catalog.sales.orders o "
+                        + "WHERE o.dt = '2026-08-19' OR o.dt IN ('2026-08-20', '2026-08-21')",
+                QueryIntent.EXPORT,
+                List.of(new TablePolicy("catalog.sales.orders", true, true, true, List.of("dt"))));
+
+        assertThat(analysis.allowed()).isTrue();
+    }
+
+    @Test
+    void rejectsUnsupportedPartitionPredicateExpressionsFailClosed() {
+        SqlAnalysis analysis = analyzer.analyze(
+                "SELECT id FROM catalog.sales.orders WHERE dt = CURRENT_DATE",
+                QueryIntent.EXPORT,
+                List.of(new TablePolicy("catalog.sales.orders", true, true, true, List.of("dt"))));
+
+        assertThat(analysis.allowed()).isFalse();
+        assertThat(analysis.rejectionReasons())
+                .contains("Table catalog.sales.orders requires a predicate on partition key dt");
+    }
+
+    @Test
     void rejectsProtectedTableSelfJoinWhenOnlyOneAliasHasPartitionPredicate() {
         SqlAnalysis analysis = analyzer.analyze(
                 "SELECT o1.id FROM catalog.sales.orders o1 "

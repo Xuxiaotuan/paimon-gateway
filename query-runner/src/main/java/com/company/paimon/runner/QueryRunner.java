@@ -71,14 +71,26 @@ public final class QueryRunner {
             }
             throw failure;
         }
+        ResultOutput output;
         try {
-            ResultOutput output = execution.execute(descriptor);
-            client.callback(descriptor, "FINISHED", output.path().toUri(), output.format());
+            output = execution.execute(descriptor);
         } catch (Exception failure) {
             try {
                 client.callback(descriptor, "FAILED");
             } catch (Exception callbackFailure) {
                 failure.addSuppressed(callbackFailure);
+            }
+            throw failure;
+        }
+        try {
+            client.callback(descriptor, "FINISHED", output.path().toUri(), output.format());
+        } catch (Exception failure) {
+            if (failure instanceof TaskDescriptorClient.CallbackRejectedException) {
+                try {
+                    client.callback(descriptor, "FAILED");
+                } catch (Exception callbackFailure) {
+                    failure.addSuppressed(callbackFailure);
+                }
             }
             throw failure;
         }

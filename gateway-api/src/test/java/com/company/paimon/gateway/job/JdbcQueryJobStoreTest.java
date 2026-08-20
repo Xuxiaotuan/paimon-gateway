@@ -377,7 +377,7 @@ class JdbcQueryJobStoreTest {
         assertThat(dispatchState(database.jdbc(), submitted.queryId())).isEqualTo("CANCEL_PENDING");
         QueryJobTransitionResult staleFinished = submissions.applyCallback(new QueryCallback(
                 submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.FINISHED,
-                submissions.jobToken(submitted)));
+                submissions.jobToken(submitted), URI.create("file:///ignored/data.csv"), "CSV"));
         assertThat(staleFinished.applied()).isFalse();
         assertThat(staleFinished.job().status()).isEqualTo(QueryStatus.CANCELLED);
 
@@ -406,7 +406,7 @@ class JdbcQueryJobStoreTest {
 
         assertThatThrownBy(() -> submissions.applyCallback(new QueryCallback(
                 submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.FINISHED,
-                submissions.jobToken(submitted))))
+                submissions.jobToken(submitted), URI.create("file:///ignored/data.json"), "JSON")))
                 .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
 
         assertThat(database.jdbc().queryForObject(
@@ -419,17 +419,23 @@ class JdbcQueryJobStoreTest {
     }
 
     @Test
-    void terminalObservationPersistsSyntheticRunningAndTerminalEventsTogether() {
+    void terminalObservationPersistsSyntheticRunningAndTerminalEventsTogether() throws Exception {
         TestDatabase database = migratedDatabase("successful-terminal-bridge");
         QuerySubmissionService submissions = service(database, new RecordingGateway(), fixedClock());
         QueryJob submitted = submissions.submit(
                 submission("successful-terminal-bridge", "SELECT id FROM orders", "SELECT 14"));
 
-        QueryJobTransitionResult result = submissions.applyCallback(new QueryCallback(
+        Path output = callbackOutput(submitted, "data.json");
+        Files.createDirectories(output.getParent());
+        Files.writeString(output, "[{}]");
+        QueryCallback finished = new QueryCallback(
                 submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.FINISHED,
-                submissions.jobToken(submitted)));
+                submissions.jobToken(submitted), output.toUri(), "JSON");
+        QueryJobTransitionResult result = submissions.applyCallback(finished);
+        QueryJobTransitionResult replay = submissions.applyCallback(finished);
 
         assertThat(result.applied()).isTrue();
+        assertThat(replay.applied()).isFalse();
         assertThat(database.jdbc().queryForObject(
                 "SELECT status FROM query_job WHERE query_id = ?", String.class, submitted.queryId()))
                 .isEqualTo("FINISHED");
@@ -441,6 +447,61 @@ class JdbcQueryJobStoreTest {
                 SELECT COUNT(*) FROM query_job_transition_event
                 WHERE query_id = ? AND from_status = 'RUNNING' AND to_status = 'FINISHED'
                 """, Integer.class, submitted.queryId())).isOne();
+        assertThat(database.jdbc().queryForObject(
+                "SELECT COUNT(*) FROM query_result WHERE query_id = ? AND attempt = ?",
+                Integer.class, submitted.queryId(), submitted.attempt())).isOne();
+        assertThat(database.jdbc().queryForObject(
+                "SELECT COUNT(*) FROM query_audit_event WHERE callback_event_id = ?",
+                Integer.class, finished.eventId())).isOne();
+    }
+
+    @Test
+    void finishedCallbackRollsBackTerminalTransitionAndAuditWhenResultPublicationFails() throws Exception {
+        TestDatabase database = migratedDatabase("atomic-result-publication");
+        Clock clock = fixedClock();
+        QuerySubmissionService submissions = transactionalService(database, clock);
+        QueryJob submitted = submissions.submit(
+                submission("atomic-result-publication", "SELECT id FROM orders", "SELECT 21"));
+        Path output = callbackOutput(submitted, "data.json");
+        Files.createDirectories(output.getParent());
+        Files.writeString(output, "[{\"id\":1}]");
+        database.jdbc().execute("""
+                ALTER TABLE query_result
+                ADD CONSTRAINT ck_test_reject_result CHECK (size_bytes < 0)
+                """);
+        UUID eventId = UUID.randomUUID();
+
+        assertThatThrownBy(() -> submissions.applyCallback(new QueryCallback(
+                submitted.queryId(), submitted.attempt(), eventId, QueryStatus.FINISHED,
+                submissions.jobToken(submitted), output.toUri(), "JSON")))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+
+        assertCallbackRolledBack(database.jdbc(), submitted.queryId(), eventId);
+    }
+
+    @Test
+    void finishedCallbackRollsBackTerminalTransitionAndResultWhenAuditFails() throws Exception {
+        TestDatabase database = migratedDatabase("atomic-callback-audit");
+        Clock clock = fixedClock();
+        QuerySubmissionService submissions = transactionalService(database, clock);
+        QueryJob submitted = submissions.submit(
+                submission("atomic-callback-audit", "SELECT id FROM orders", "SELECT 22"));
+        Path output = callbackOutput(submitted, "data.json");
+        Files.createDirectories(output.getParent());
+        Files.writeString(output, "[{\"id\":1}]");
+        database.jdbc().execute("""
+                ALTER TABLE query_audit_event
+                ADD CONSTRAINT ck_test_reject_callback_audit
+                CHECK (detail <> 'FINISHED:ACCEPTED')
+                """);
+        UUID eventId = UUID.randomUUID();
+
+        assertThatThrownBy(() -> submissions.applyCallback(new QueryCallback(
+                submitted.queryId(), submitted.attempt(), eventId, QueryStatus.FINISHED,
+                submissions.jobToken(submitted), output.toUri(), "JSON")))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+
+        assertCallbackRolledBack(database.jdbc(), submitted.queryId(), eventId);
     }
 
     @Test
@@ -867,6 +928,46 @@ class JdbcQueryJobStoreTest {
                 gateway,
                 clock,
                 audit);
+    }
+
+    private QuerySubmissionService transactionalService(TestDatabase database, Clock clock) {
+        ResultPathFactory paths = new ResultPathFactory(resultRoot.toUri());
+        return new QuerySubmissionService(
+                new JdbcQueryJobStore(database.jdbc(), database.transactions()),
+                new RecordingGateway(),
+                paths,
+                new JobTokenService("durable-job-token-secret"),
+                clock,
+                RuntimeDescriptorSettings.defaults(),
+                new ResultAccessService(
+                        paths,
+                        new JdbcQueryResultRepository(database.jdbc()),
+                        clock,
+                        Duration.ofMinutes(5),
+                        "result-signing-secret",
+                        URI.create("http://gateway.test/api/query-results/download")),
+                new QueryAuditService(database.jdbc(), clock),
+                database.transactions());
+    }
+
+    private Path callbackOutput(QueryJob job, String fileName) {
+        ResultPathFactory paths = new ResultPathFactory(resultRoot.toUri());
+        return Path.of(URI.create(paths.resultPath(job.tenantId(), job.queryId(), job.attempt()))).resolve(fileName);
+    }
+
+    private static void assertCallbackRolledBack(JdbcTemplate jdbc, UUID queryId, UUID eventId) {
+        assertThat(jdbc.queryForObject(
+                "SELECT status FROM query_job WHERE query_id = ?", String.class, queryId))
+                .isEqualTo("SUBMITTED");
+        assertThat(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM query_job_transition_event WHERE query_id = ? AND event_id = ?",
+                Integer.class, queryId, eventId)).isZero();
+        assertThat(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM query_audit_event WHERE callback_event_id = ?",
+                Integer.class, eventId)).isZero();
+        assertThat(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM query_result WHERE query_id = ?",
+                Integer.class, queryId)).isZero();
     }
 
     private QuerySubmissionService service(

@@ -131,9 +131,11 @@ public class GatewayRuntimeConfiguration {
             Clock clock,
             RuntimeDescriptorSettings descriptorSettings,
             ResultAccessService resultAccess,
-            QueryAuditService audit) {
+            QueryAuditService audit,
+            PlatformTransactionManager transactionManager) {
         return new QuerySubmissionService(
-                store, flink, resultPaths, jobTokens, clock, descriptorSettings, resultAccess, audit);
+                store, flink, resultPaths, jobTokens, clock, descriptorSettings, resultAccess, audit,
+                transactionManager);
     }
 
     @Bean

@@ -64,6 +64,18 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     }
 
     @Override
+    public synchronized java.util.List<QueryJob> pendingCancellations(Instant now, int limit) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        return dispatches.entrySet().stream()
+                .filter(entry -> entry.getValue() == DispatchState.CANCEL_PENDING)
+                .limit(limit)
+                .map(entry -> jobs.get(entry.getKey()))
+                .toList();
+    }
+
+    @Override
     public synchronized boolean claimDispatch(QueryJob job, Instant now, Instant leaseUntil) {
         QueryJobIdentity identity = QueryJobIdentity.from(job);
         if (dispatches.get(identity) != DispatchState.PENDING) {
@@ -74,11 +86,17 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     }
 
     @Override
-    public synchronized DispatchMarkResult markDispatched(QueryJob job, Instant dispatchedAt) {
+    public synchronized DispatchMarkResult markDispatched(
+            QueryJob job, Instant dispatchedAt, Instant cancellationLeaseUntil) {
         QueryJobIdentity identity = QueryJobIdentity.from(job);
         DispatchState state = dispatches.get(identity);
         if (state == DispatchState.CANCELLED) {
-            return DispatchMarkResult.CANCELLED;
+            dispatches.put(identity, DispatchState.CANCELLING);
+            return DispatchMarkResult.CANCEL_PENDING;
+        }
+        if (state == DispatchState.CANCEL_PENDING) {
+            dispatches.put(identity, DispatchState.CANCELLING);
+            return DispatchMarkResult.CANCEL_PENDING;
         }
         if (state != DispatchState.DISPATCHING) {
             throw new IllegalStateException("Query dispatch claim is no longer held");
@@ -98,10 +116,39 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     @Override
     public synchronized void cancelDispatch(QueryJob job, Instant cancelledAt) {
         QueryJobIdentity identity = QueryJobIdentity.from(job);
-        if (!dispatches.containsKey(identity)) {
-            throw new IllegalStateException("Query dispatch outbox row was not found");
+        DispatchState state = dispatches.get(identity);
+        if (state == null || state == DispatchState.CANCELLED
+                || state == DispatchState.CANCEL_PENDING || state == DispatchState.CANCELLING) {
+            return;
         }
         dispatches.put(identity, DispatchState.CANCELLED);
+    }
+
+    @Override
+    public synchronized boolean claimCancellation(QueryJob job, Instant now, Instant leaseUntil) {
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        if (dispatches.get(identity) != DispatchState.CANCEL_PENDING) {
+            return false;
+        }
+        dispatches.put(identity, DispatchState.CANCELLING);
+        return true;
+    }
+
+    @Override
+    public synchronized void completeCancellation(QueryJob job, Instant cancelledAt) {
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        DispatchState state = dispatches.get(identity);
+        if (state == DispatchState.CANCEL_PENDING || state == DispatchState.CANCELLING) {
+            dispatches.put(identity, DispatchState.CANCELLED);
+        }
+    }
+
+    @Override
+    public synchronized void releaseCancellation(QueryJob job, Instant updatedAt, Instant nextAttemptAt) {
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        if (dispatches.get(identity) == DispatchState.CANCELLING) {
+            dispatches.put(identity, DispatchState.CANCEL_PENDING);
+        }
     }
 
     public synchronized QueryJob find(UUID queryId, int attempt) {
@@ -169,6 +216,8 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
         PENDING,
         DISPATCHING,
         DISPATCHED,
+        CANCEL_PENDING,
+        CANCELLING,
         CANCELLED
     }
 

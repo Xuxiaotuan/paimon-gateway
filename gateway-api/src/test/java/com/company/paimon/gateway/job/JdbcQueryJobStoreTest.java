@@ -13,6 +13,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 
 import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -24,6 +25,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -236,6 +238,80 @@ class JdbcQueryJobStoreTest {
     }
 
     @Test
+    void failedLateCreateCompensationIsRecoveredAfterRestart() throws Exception {
+        TestDatabase database = migratedDatabase("failed-cancel-compensation");
+        MutableClock clock = new MutableClock(Instant.parse("2026-08-20T03:00:00Z"));
+        FailingCompensationGateway gateway = new FailingCompensationGateway();
+        QuerySubmissionService submissions = service(database, gateway, clock);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<QueryJob> future = executor.submit(() -> submissions.submit(
+                    submission("failed-compensation", "SELECT id FROM orders", "SELECT 21")));
+            assertThat(gateway.claimedBeforeCreate.await(5, TimeUnit.SECONDS)).isTrue();
+            UUID queryId = queryId(database.jdbc(), "failed-compensation");
+
+            lifecycle(database, submissions, gateway, clock).cancel(
+                    queryId, 0, new TrustedRequestContext("tenant-a", "requester-a"));
+            gateway.allowCreate.countDown();
+
+            assertThatThrownBy(() -> future.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class)
+                    .hasRootCauseMessage("compensation unavailable");
+            assertThat(gateway.active.get()).isTrue();
+            assertThat(dispatchState(database.jdbc(), queryId)).isEqualTo("CANCEL_PENDING");
+
+            QuerySubmissionService restarted = service(database, gateway, clock);
+            QueryDispatchRecovery recovery = new QueryDispatchRecovery(restarted, 10);
+            recovery.recoverAtStartup();
+            assertThat(gateway.active.get()).isTrue();
+            assertThat(gateway.cancellations.get()).isEqualTo(2);
+
+            clock.advance(Duration.ofSeconds(5));
+            recovery.recoverPending();
+
+            assertThat(gateway.active.get()).isFalse();
+            assertThat(gateway.cancellations.get()).isEqualTo(3);
+            assertThat(dispatchState(database.jdbc(), queryId)).isEqualTo("CANCELLED");
+        } finally {
+            gateway.allowCreate.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void cancellationRecoveryPassIsBounded() {
+        TestDatabase database = migratedDatabase("bounded-cancellation-recovery");
+        MutableClock clock = new MutableClock(Instant.parse("2026-08-20T03:00:00Z"));
+        QuerySubmissionService initial = service(database, new RecordingGateway(), clock);
+        QueryJob first = initial.submit(submission("cancel-bound-1", "SELECT 1", "SELECT 23"));
+        QueryJob second = initial.submit(submission("cancel-bound-2", "SELECT 2", "SELECT 24"));
+        database.jdbc().update("""
+                        UPDATE query_dispatch_outbox
+                        SET dispatch_state = 'CANCEL_PENDING', lease_until = NULL, next_attempt_at = ?
+                        WHERE query_id IN (?, ?)
+                        """,
+                java.sql.Timestamp.from(clock.instant()), first.queryId(), second.queryId());
+        CountingCancellationGateway gateway = new CountingCancellationGateway();
+        QueryDispatchRecovery recovery = new QueryDispatchRecovery(service(database, gateway, clock), 1);
+
+        recovery.recoverAtStartup();
+
+        assertThat(gateway.cancellations.get()).isOne();
+        assertThat(database.jdbc().queryForObject(
+                "SELECT COUNT(*) FROM query_dispatch_outbox WHERE dispatch_state = 'CANCEL_PENDING'",
+                Integer.class)).isOne();
+
+        recovery.recoverPending();
+
+        assertThat(gateway.cancellations.get()).isEqualTo(2);
+        assertThat(database.jdbc().queryForObject(
+                "SELECT COUNT(*) FROM query_dispatch_outbox WHERE dispatch_state = 'CANCEL_PENDING'",
+                Integer.class)).isZero();
+    }
+
+    @Test
     void cancellationIdempotentlySuppressesPendingAndDispatchedRowsAcrossRestart() {
         TestDatabase database = migratedDatabase("cancel-pending-dispatched");
         Clock clock = fixedClock();
@@ -267,6 +343,62 @@ class JdbcQueryJobStoreTest {
                 dispatched.queryId(), 0, new TrustedRequestContext("tenant-a", "requester-a"));
 
         assertThat(dispatchState(database.jdbc(), dispatched.queryId())).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    void cancellationCleansUpUpgradedJobWithoutOutboxRow() throws Exception {
+        DriverManagerDataSource dataSource = new DriverManagerDataSource(
+                "jdbc:h2:mem:legacy-job-cancellation-" + UUID.randomUUID()
+                        + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1",
+                "sa",
+                "");
+        Flyway.configure().dataSource(dataSource).target("4").load().migrate();
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        Clock clock = fixedClock();
+        UUID queryId = UUID.randomUUID();
+        jdbc.update("""
+                        INSERT INTO query_job (
+                            query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
+                            cr_name, created_at, updated_at, export_format)
+                        VALUES (?, 0, 'RUNNING', 'PREVIEW', 'requester-a', 'tenant-a',
+                            CAST(? AS JSONB), 'legacy-cr', ?, ?, 'CSV')
+                        """,
+                queryId, "{\"version\":7}", java.sql.Timestamp.from(clock.instant()),
+                java.sql.Timestamp.from(clock.instant()));
+        QueryJob legacyJob = new QueryJob(
+                queryId, 0, QueryStatus.RUNNING, "PREVIEW", "requester-a", "tenant-a", "{\"version\":7}",
+                "legacy", "legacy", "SELECT 1", "legacy-cr", clock.instant(), clock.instant(), "CSV");
+        new QueryAuditService(jdbc, clock).recordSubmitted(legacyJob, "SELECT 22");
+        Flyway.configure().dataSource(dataSource).load().migrate();
+        TestDatabase database = new TestDatabase(jdbc, new DataSourceTransactionManager(dataSource));
+        CountingCancellationGateway gateway = new CountingCancellationGateway();
+        QuerySubmissionService submissions = service(database, gateway, clock);
+        assertThat(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM query_dispatch_outbox WHERE query_id = ? AND attempt = ?",
+                Integer.class, legacyJob.queryId(), legacyJob.attempt())).isZero();
+        ResultPathFactory paths = new ResultPathFactory(resultRoot.toUri());
+        Path taskPrefix = Path.of(URI.create(
+                paths.resultPath(legacyJob.tenantId(), legacyJob.queryId(), legacyJob.attempt())));
+        Files.createDirectories(taskPrefix);
+        Files.writeString(taskPrefix.resolve("data.csv"), "result");
+
+        lifecycle(database, submissions, gateway, clock).cancel(
+                legacyJob.queryId(), legacyJob.attempt(),
+                new TrustedRequestContext("tenant-a", "requester-a"));
+
+        assertThat(gateway.cancellations.get()).isOne();
+        assertThat(taskPrefix).doesNotExist();
+        assertThat(database.jdbc().queryForObject(
+                "SELECT COUNT(*) FROM query_result_revocation WHERE query_id = ? AND attempt = ?",
+                Integer.class, legacyJob.queryId(), legacyJob.attempt())).isOne();
+        assertThat(database.jdbc().queryForObject("""
+                SELECT COUNT(*) FROM query_dispatch_outbox
+                WHERE query_id = ? AND attempt = ? AND dispatch_state IN ('PENDING', 'DISPATCHING')
+                """, Integer.class, legacyJob.queryId(), legacyJob.attempt())).isZero();
+
+        RecordingGateway restartedGateway = new RecordingGateway();
+        assertThat(service(database, restartedGateway, clock).recoverPendingDispatches(10)).isZero();
+        assertThat(restartedGateway.jobs).isEmpty();
     }
 
     @Test
@@ -562,6 +694,47 @@ class JdbcQueryJobStoreTest {
         public void cancel(QueryJob job) {
             cancellations.incrementAndGet();
             active.set(false);
+        }
+    }
+
+    private static final class FailingCompensationGateway extends RecordingGateway {
+        private final CountDownLatch claimedBeforeCreate = new CountDownLatch(1);
+        private final CountDownLatch allowCreate = new CountDownLatch(1);
+        private final AtomicBoolean active = new AtomicBoolean();
+        private final AtomicBoolean failedCompensation = new AtomicBoolean();
+        private final AtomicInteger cancellations = new AtomicInteger();
+
+        @Override
+        public void submit(QueryJob job, String resultPath, String jobToken) {
+            claimedBeforeCreate.countDown();
+            try {
+                if (!allowCreate.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Timed out waiting to create external resource");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Dispatch interrupted", interrupted);
+            }
+            active.set(true);
+            super.submit(job, resultPath, jobToken);
+        }
+
+        @Override
+        public void cancel(QueryJob job) {
+            cancellations.incrementAndGet();
+            if (active.get() && failedCompensation.compareAndSet(false, true)) {
+                throw new IllegalStateException("compensation unavailable");
+            }
+            active.set(false);
+        }
+    }
+
+    private static final class CountingCancellationGateway extends RecordingGateway {
+        private final AtomicInteger cancellations = new AtomicInteger();
+
+        @Override
+        public void cancel(QueryJob job) {
+            cancellations.incrementAndGet();
         }
     }
 

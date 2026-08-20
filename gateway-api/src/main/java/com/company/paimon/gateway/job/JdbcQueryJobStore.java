@@ -85,6 +85,26 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     }
 
     @Override
+    public List<QueryJob> pendingCancellations(Instant now, int limit) {
+        Objects.requireNonNull(now, "now");
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        return jdbc.query("""
+                        SELECT j.query_id, j.attempt, j.status, j.intent, j.requester_id, j.tenant_id,
+                               j.policy_snapshot, j.catalog, j.schema_name, j.approved_sql, j.cr_name,
+                               j.created_at, j.updated_at, j.export_format
+                        FROM query_dispatch_outbox d
+                        JOIN query_job j ON j.query_id = d.query_id AND j.attempt = d.attempt
+                        WHERE d.dispatch_state = 'CANCEL_PENDING'
+                          AND d.next_attempt_at <= ?
+                          AND (d.lease_until IS NULL OR d.lease_until <= ?)
+                        ORDER BY d.next_attempt_at, d.updated_at, d.created_at, d.query_id, d.attempt
+                        LIMIT ?
+                        """, this::job, timestamp(now), timestamp(now), limit);
+    }
+
+    @Override
     public boolean claimDispatch(QueryJob job, Instant now, Instant leaseUntil) {
         Objects.requireNonNull(job, "job");
         Objects.requireNonNull(now, "now");
@@ -107,9 +127,11 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     }
 
     @Override
-    public DispatchMarkResult markDispatched(QueryJob job, Instant dispatchedAt) {
+    public DispatchMarkResult markDispatched(
+            QueryJob job, Instant dispatchedAt, Instant cancellationLeaseUntil) {
         Objects.requireNonNull(job, "job");
         Objects.requireNonNull(dispatchedAt, "dispatchedAt");
+        Objects.requireNonNull(cancellationLeaseUntil, "cancellationLeaseUntil");
         int updated = jdbc.update("""
                         UPDATE query_dispatch_outbox
                         SET dispatch_state = 'DISPATCHED', lease_until = NULL,
@@ -120,9 +142,20 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         if (updated == 1) {
             return DispatchMarkResult.DISPATCHED;
         }
+        int cancellationPending = jdbc.update("""
+                        UPDATE query_dispatch_outbox
+                        SET dispatch_state = 'CANCEL_PENDING', lease_until = ?, next_attempt_at = ?, updated_at = ?,
+                            dispatch_attempt_count = dispatch_attempt_count + 1
+                        WHERE query_id = ? AND attempt = ? AND dispatch_state = 'CANCELLED'
+                        """,
+                timestamp(cancellationLeaseUntil), timestamp(dispatchedAt), timestamp(dispatchedAt),
+                job.queryId(), job.attempt());
+        if (cancellationPending == 1) {
+            return DispatchMarkResult.CANCEL_PENDING;
+        }
         String state = dispatchState(job);
-        if ("CANCELLED".equals(state)) {
-            return DispatchMarkResult.CANCELLED;
+        if ("CANCEL_PENDING".equals(state)) {
+            return DispatchMarkResult.CANCEL_PENDING;
         }
         throw new IllegalStateException("Query dispatch claim is no longer held");
     }
@@ -144,15 +177,56 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     public void cancelDispatch(QueryJob job, Instant cancelledAt) {
         Objects.requireNonNull(job, "job");
         Objects.requireNonNull(cancelledAt, "cancelledAt");
-        int updated = jdbc.update("""
+        jdbc.update("""
                         UPDATE query_dispatch_outbox
-                        SET dispatch_state = 'CANCELLED', lease_until = NULL, updated_at = ?
-                        WHERE query_id = ? AND attempt = ? AND dispatch_state <> 'CANCELLED'
+                        SET dispatch_state = 'CANCELLED', lease_until = NULL, next_attempt_at = ?, updated_at = ?
+                        WHERE query_id = ? AND attempt = ?
+                          AND dispatch_state IN ('PENDING', 'DISPATCHING', 'DISPATCHED')
                         """,
-                timestamp(cancelledAt), job.queryId(), job.attempt());
-        if (updated == 0 && !"CANCELLED".equals(dispatchState(job))) {
-            throw new IllegalStateException("Query dispatch outbox row was not found");
-        }
+                timestamp(cancelledAt), timestamp(cancelledAt), job.queryId(), job.attempt());
+    }
+
+    @Override
+    public boolean claimCancellation(QueryJob job, Instant now, Instant leaseUntil) {
+        Objects.requireNonNull(job, "job");
+        Objects.requireNonNull(now, "now");
+        Objects.requireNonNull(leaseUntil, "leaseUntil");
+        return jdbc.update("""
+                        UPDATE query_dispatch_outbox
+                        SET lease_until = ?, updated_at = ?,
+                            dispatch_attempt_count = dispatch_attempt_count + 1
+                        WHERE query_id = ? AND attempt = ? AND dispatch_state = 'CANCEL_PENDING'
+                          AND next_attempt_at <= ?
+                          AND (lease_until IS NULL OR lease_until <= ?)
+                        """,
+                timestamp(leaseUntil), timestamp(now), job.queryId(), job.attempt(),
+                timestamp(now), timestamp(now)) == 1;
+    }
+
+    @Override
+    public void completeCancellation(QueryJob job, Instant cancelledAt) {
+        Objects.requireNonNull(job, "job");
+        Objects.requireNonNull(cancelledAt, "cancelledAt");
+        jdbc.update("""
+                        UPDATE query_dispatch_outbox
+                        SET dispatch_state = 'CANCELLED', lease_until = NULL,
+                            next_attempt_at = ?, updated_at = ?
+                        WHERE query_id = ? AND attempt = ? AND dispatch_state = 'CANCEL_PENDING'
+                        """,
+                timestamp(cancelledAt), timestamp(cancelledAt), job.queryId(), job.attempt());
+    }
+
+    @Override
+    public void releaseCancellation(QueryJob job, Instant updatedAt, Instant nextAttemptAt) {
+        Objects.requireNonNull(job, "job");
+        Objects.requireNonNull(updatedAt, "updatedAt");
+        Objects.requireNonNull(nextAttemptAt, "nextAttemptAt");
+        jdbc.update("""
+                        UPDATE query_dispatch_outbox
+                        SET lease_until = NULL, next_attempt_at = ?, updated_at = ?
+                        WHERE query_id = ? AND attempt = ? AND dispatch_state = 'CANCEL_PENDING'
+                        """,
+                timestamp(nextAttemptAt), timestamp(updatedAt), job.queryId(), job.attempt());
     }
 
     @Override

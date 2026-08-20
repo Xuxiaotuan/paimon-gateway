@@ -27,5 +27,6 @@ public final class QueryDispatchRecovery {
     @Scheduled(fixedDelayString = "${query-dispatch.recovery-interval-ms:30000}")
     public void recoverPending() {
         submissions.recoverPendingDispatches(batchSize);
+        submissions.recoverPendingCancellations(batchSize);
     }
 }

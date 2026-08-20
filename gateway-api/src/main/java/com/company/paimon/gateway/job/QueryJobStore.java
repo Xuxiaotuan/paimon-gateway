@@ -19,17 +19,25 @@ public interface QueryJobStore extends QueryJobTransitionStore {
 
     List<QueryJob> pendingDispatches(Instant now, int limit);
 
+    List<QueryJob> pendingCancellations(Instant now, int limit);
+
     boolean claimDispatch(QueryJob job, Instant now, Instant leaseUntil);
 
-    DispatchMarkResult markDispatched(QueryJob job, Instant dispatchedAt);
+    DispatchMarkResult markDispatched(QueryJob job, Instant dispatchedAt, Instant cancellationLeaseUntil);
 
     void releaseDispatch(QueryJob job, Instant updatedAt, Instant nextAttemptAt);
 
     void cancelDispatch(QueryJob job, Instant cancelledAt);
 
+    boolean claimCancellation(QueryJob job, Instant now, Instant leaseUntil);
+
+    void completeCancellation(QueryJob job, Instant cancelledAt);
+
+    void releaseCancellation(QueryJob job, Instant updatedAt, Instant nextAttemptAt);
+
     enum DispatchMarkResult {
         DISPATCHED,
-        CANCELLED
+        CANCEL_PENDING
     }
 
     record SubmissionClaim(QueryJob job, boolean created) {

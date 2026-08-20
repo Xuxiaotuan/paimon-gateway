@@ -141,6 +141,25 @@ public final class QuerySubmissionService {
         return dispatched;
     }
 
+    public int recoverPendingCancellations(int limit) {
+        List<QueryJob> pending = store.pendingCancellations(clock.instant(), limit);
+        int cancelled = 0;
+        for (QueryJob job : pending) {
+            Instant now = clock.instant();
+            if (!store.claimCancellation(job, now, now.plus(DISPATCH_LEASE))) {
+                continue;
+            }
+            try {
+                compensateCancellation(job);
+                cancelled++;
+            } catch (RuntimeException failure) {
+                LOG.warn("Query cancellation recovery failed for query {}/{}; retry was scheduled ({})",
+                        job.queryId(), job.attempt(), failure.getClass().getSimpleName());
+            }
+        }
+        return cancelled;
+    }
+
     public QueryJobTransitionResult applyCallback(QueryCallback callback) {
         Objects.requireNonNull(callback, "callback");
         QueryJob job = store.find(callback.queryId(), callback.attempt());
@@ -202,20 +221,33 @@ public final class QuerySubmissionService {
         if (!store.claimDispatch(job, now, now.plus(DISPATCH_LEASE))) {
             return false;
         }
+        QueryJobStore.DispatchMarkResult marked;
         try {
             flinkJobGateway.submit(
                     job,
                     resultPaths.resultPath(job.tenantId(), job.queryId(), job.attempt()),
                     jobTokens.issue(job));
-            QueryJobStore.DispatchMarkResult marked = store.markDispatched(job, clock.instant());
-            if (marked == QueryJobStore.DispatchMarkResult.CANCELLED) {
-                flinkJobGateway.cancel(job);
-                return false;
-            }
-            return true;
+            Instant dispatchedAt = clock.instant();
+            marked = store.markDispatched(job, dispatchedAt, dispatchedAt.plus(DISPATCH_LEASE));
         } catch (RuntimeException failure) {
             Instant failedAt = clock.instant();
             store.releaseDispatch(job, failedAt, failedAt.plus(DISPATCH_RETRY_DELAY));
+            throw failure;
+        }
+        if (marked == QueryJobStore.DispatchMarkResult.CANCEL_PENDING) {
+            compensateCancellation(job);
+            return false;
+        }
+        return true;
+    }
+
+    private void compensateCancellation(QueryJob job) {
+        try {
+            flinkJobGateway.cancel(job);
+            store.completeCancellation(job, clock.instant());
+        } catch (RuntimeException failure) {
+            Instant failedAt = clock.instant();
+            store.releaseCancellation(job, failedAt, failedAt.plus(DISPATCH_RETRY_DELAY));
             throw failure;
         }
     }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ApiRequestError } from '../services/http'
 import { createPolicyClient, type Policy } from '../services/policies'
 import { useAuthStore } from '../stores/auth'
@@ -9,6 +9,7 @@ const client = createPolicyClient(auth.authenticatedFetch)
 const policies = ref<Policy[]>([])
 const loading = ref(true)
 const saving = ref(false)
+const busy = computed(() => loading.value || saving.value)
 const errorMessage = ref('')
 const notice = ref('')
 const conflict = ref(false)
@@ -40,12 +41,11 @@ function resetForm() {
 }
 
 async function loadPolicies() {
+  if (saving.value || (loading.value && controller !== null)) return
   generation += 1
   const current = generation
-  controller?.abort()
   const request = new AbortController()
   controller = request
-  saving.value = false
   loading.value = true
   errorMessage.value = ''
   conflict.value = false
@@ -58,7 +58,10 @@ async function loadPolicies() {
   } catch (error) {
     if (current === generation && !request.signal.aborted) errorMessage.value = visibleError(error, '策略加载失败')
   } finally {
-    if (current === generation) loading.value = false
+    if (current === generation) {
+      loading.value = false
+      if (controller === request) controller = null
+    }
   }
 }
 
@@ -67,6 +70,7 @@ function currentOperation(operationGeneration: number, request: AbortController)
 }
 
 function edit(policy: Policy) {
+  if (busy.value) return
   const segments = policy.qualifiedTable.split('.')
   ;[catalog.value, schema.value, table.value] = segments
   previewAllowed.value = policy.previewAllowed
@@ -89,7 +93,7 @@ function validIdentity(): boolean {
 }
 
 async function save() {
-  if (saving.value) return
+  if (busy.value) return
   errorMessage.value = ''
   notice.value = ''
   conflict.value = false
@@ -102,7 +106,7 @@ async function save() {
     errorMessage.value = '启用分区条件时至少填写一个分区键。'
     return
   }
-  const request = controller ?? new AbortController()
+  const request = new AbortController()
   controller = request
   const operationGeneration = generation
   saving.value = true
@@ -131,21 +135,25 @@ async function save() {
       errorMessage.value = visibleError(error, '策略保存失败')
     }
   } finally {
-    if (currentOperation(operationGeneration, request)) saving.value = false
+    if (currentOperation(operationGeneration, request)) {
+      saving.value = false
+      if (controller === request) controller = null
+    }
   }
 }
 
 function askDelete(policy: Policy) {
+  if (busy.value) return
   deleting.value = policy.qualifiedTable
   errorMessage.value = ''
   conflict.value = false
 }
 
 async function confirmDelete() {
-  if (deleting.value === null || saving.value) return
+  if (deleting.value === null || busy.value) return
   const policy = policies.value.find((item) => item.qualifiedTable === deleting.value)
   if (policy === undefined) return
-  const request = controller ?? new AbortController()
+  const request = new AbortController()
   controller = request
   const operationGeneration = generation
   saving.value = true
@@ -165,7 +173,10 @@ async function confirmDelete() {
       errorMessage.value = visibleError(error, '策略删除失败')
     }
   } finally {
-    if (currentOperation(operationGeneration, request)) saving.value = false
+    if (currentOperation(operationGeneration, request)) {
+      saving.value = false
+      if (controller === request) controller = null
+    }
   }
 }
 
@@ -178,25 +189,25 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="page">
-    <header class="page-heading"><div><p class="eyebrow">VERSIONED POLICY</p><h1>策略</h1></div><button type="button" @click="loadPolicies">刷新策略</button></header>
+    <header class="page-heading"><div><p class="eyebrow">VERSIONED POLICY</p><h1>策略</h1></div><button type="button" :disabled="busy" @click="loadPolicies">刷新策略</button></header>
     <p class="scope">策略由服务端租户上下文管理；保存与删除均使用精确版本，冲突不会自动覆盖。</p>
     <p v-if="errorMessage" role="alert">{{ errorMessage }}</p>
-    <button v-if="conflict" type="button" class="reload" @click="loadPolicies">重新加载策略</button>
+    <button v-if="conflict" type="button" class="reload" :disabled="busy" @click="loadPolicies">重新加载策略</button>
     <p v-if="notice" class="notice" aria-live="polite">{{ notice }}</p>
 
     <div class="layout">
       <form class="card form" @submit.prevent="save">
         <h2>{{ expectedVersion === 0 ? '创建策略' : `编辑策略 · 版本 ${expectedVersion}` }}</h2>
         <div class="segments">
-          <label>Catalog<input v-model="catalog" autocomplete="off"></label>
-          <label>Schema<input v-model="schema" autocomplete="off"></label>
-          <label>Table<input v-model="table" autocomplete="off"></label>
+          <label>Catalog<input v-model="catalog" :disabled="busy" autocomplete="off"></label>
+          <label>Schema<input v-model="schema" :disabled="busy" autocomplete="off"></label>
+          <label>Table<input v-model="table" :disabled="busy" autocomplete="off"></label>
         </div>
-        <label class="check"><input v-model="previewAllowed" type="checkbox">允许 Preview</label>
-        <label class="check"><input v-model="exportAllowed" type="checkbox">允许 Export</label>
-        <label class="check"><input v-model="requiresPartitionPredicate" type="checkbox">必须包含分区条件</label>
-        <label>分区键<input v-model="partitionKeysText" placeholder="dt, region" autocomplete="off"></label>
-        <div class="actions"><button type="submit" class="primary" :disabled="saving">保存策略</button><button type="button" :disabled="saving" @click="resetForm">清空</button></div>
+        <label class="check"><input v-model="previewAllowed" :disabled="busy" type="checkbox">允许 Preview</label>
+        <label class="check"><input v-model="exportAllowed" :disabled="busy" type="checkbox">允许 Export</label>
+        <label class="check"><input v-model="requiresPartitionPredicate" :disabled="busy" type="checkbox">必须包含分区条件</label>
+        <label>分区键<input v-model="partitionKeysText" :disabled="busy" placeholder="dt, region" autocomplete="off"></label>
+        <div class="actions"><button type="submit" class="primary" :disabled="busy">保存策略</button><button type="button" :disabled="busy" @click="resetForm">清空</button></div>
       </form>
 
       <section class="card list" aria-label="生效策略">
@@ -207,11 +218,11 @@ onBeforeUnmount(() => {
           <div><strong>{{ policy.qualifiedTable }}</strong><span>版本 {{ policy.version }}</span></div>
           <p>Preview {{ policy.previewAllowed ? '允许' : '禁止' }} · Export {{ policy.exportAllowed ? '允许' : '禁止' }}</p>
           <p>分区条件：{{ policy.requiresPartitionPredicate ? policy.partitionKeys.join(', ') : '不要求' }}</p>
-          <div class="actions"><button type="button" :aria-label="`编辑 ${policy.qualifiedTable}`" @click="edit(policy)">编辑</button><button type="button" class="danger" :aria-label="`删除 ${policy.qualifiedTable}`" @click="askDelete(policy)">删除</button></div>
+          <div class="actions"><button type="button" :disabled="busy" :aria-label="`编辑 ${policy.qualifiedTable}`" @click="edit(policy)">编辑</button><button type="button" class="danger" :disabled="busy" :aria-label="`删除 ${policy.qualifiedTable}`" @click="askDelete(policy)">删除</button></div>
           <div v-if="deleting === policy.qualifiedTable" class="confirmation" role="group" aria-label="删除确认">
             <p>确定删除 {{ policy.qualifiedTable }}？</p>
-            <button type="button" class="danger" :disabled="saving" @click="confirmDelete">确认删除</button>
-            <button type="button" :disabled="saving" @click="deleting = null">保留策略</button>
+            <button type="button" class="danger" :disabled="busy" @click="confirmDelete">确认删除</button>
+            <button type="button" :disabled="busy" @click="deleting = null">保留策略</button>
           </div>
         </article>
       </section>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ApiRequestError } from '../services/http'
 import { createQueryClient, type QuerySummary } from '../services/query'
@@ -13,10 +13,16 @@ const loading = ref(false)
 const actionBusy = ref(false)
 const errorMessage = ref('')
 const notice = ref('')
+const publicationState = ref<'none' | 'waiting' | 'expired'>('none')
 let generation = 0
 let controller: AbortController | null = null
+let statusController: AbortController | null = null
+let statusRequestSequence = 0
 let statusTimer: number | null = null
+let publicationAttempts = 0
 const objectUrls = new Map<string, number | null>()
+const PUBLICATION_RECHECK_INTERVAL = 5_000
+const PUBLICATION_RECHECK_LIMIT = 12
 
 function clearStatusTimer() {
   if (statusTimer !== null) window.clearTimeout(statusTimer)
@@ -46,29 +52,84 @@ function current(currentGeneration: number, request: AbortController): boolean {
   return generation === currentGeneration && !request.signal.aborted
 }
 
-function scheduleStatus(currentGeneration: number, request: AbortController) {
-  clearStatusTimer()
-  if (job.value?.terminal) return
-  statusTimer = window.setTimeout(() => void refreshStatus(currentGeneration, request), 10_000)
+function currentStatus(currentGeneration: number, sequence: number, request: AbortController): boolean {
+  return generation === currentGeneration
+    && statusRequestSequence === sequence
+    && statusController === request
+    && !request.signal.aborted
 }
 
-async function refreshStatus(currentGeneration: number, request: AbortController) {
+function retireStatusRequest() {
+  statusRequestSequence += 1
+  statusController?.abort()
+  statusController = null
+}
+
+function awaitingPublication(): boolean {
+  return job.value?.status === 'FINISHED' && job.value.terminal && !job.value.downloadable
+}
+
+function updatePublicationState() {
+  if (!awaitingPublication()) {
+    publicationAttempts = 0
+    publicationState.value = 'none'
+    return
+  }
+  publicationState.value = publicationAttempts >= PUBLICATION_RECHECK_LIMIT ? 'expired' : 'waiting'
+}
+
+function scheduleStatus(currentGeneration: number) {
+  clearStatusTimer()
+  if (generation !== currentGeneration || document.visibilityState !== 'visible' || job.value === null) return
+  let delay = 10_000
+  let publicationAttempt = false
+  if (job.value.terminal) {
+    if (!awaitingPublication() || publicationAttempts >= PUBLICATION_RECHECK_LIMIT) return
+    delay = PUBLICATION_RECHECK_INTERVAL
+    publicationAttempt = true
+  }
+  statusTimer = window.setTimeout(() => {
+    statusTimer = null
+    void refreshStatus(currentGeneration, publicationAttempt)
+  }, delay)
+}
+
+async function refreshStatus(currentGeneration: number, publicationAttempt = false) {
   const identity = routeIdentity()
-  if (identity === null || !current(currentGeneration, request)) return
+  if (identity === null || generation !== currentGeneration || document.visibilityState !== 'visible') return
+  clearStatusTimer()
+  statusController?.abort()
+  const request = new AbortController()
+  const sequence = statusRequestSequence + 1
+  statusRequestSequence = sequence
+  statusController = request
+  if (publicationAttempt) publicationAttempts += 1
   try {
     const status = await queries.status(identity.queryId, request.signal, identity.attempt)
-    if (!current(currentGeneration, request) || job.value === null) return
+    if (!currentStatus(currentGeneration, sequence, request) || job.value === null) return
     job.value = { ...job.value, ...status }
-    scheduleStatus(currentGeneration, request)
+    updatePublicationState()
+    statusController = null
+    scheduleStatus(currentGeneration)
   } catch (error) {
-    if (current(currentGeneration, request)) errorMessage.value = visibleError(error, '任务状态刷新失败')
+    if (!currentStatus(currentGeneration, sequence, request)) return
+    errorMessage.value = visibleError(error, '任务状态刷新失败')
+    updatePublicationState()
+    statusController = null
+    scheduleStatus(currentGeneration)
   }
 }
 
 function refreshStatusNow() {
-  if (controller === null || job.value?.terminal) return
+  if (controller === null || job.value === null) return
+  errorMessage.value = ''
+  void refreshStatus(generation)
+}
+
+function handleVisibilityChange() {
   clearStatusTimer()
-  void refreshStatus(generation, controller)
+  retireStatusRequest()
+  if (document.visibilityState === 'visible' && job.value !== null) void refreshStatus(generation)
 }
 
 function visibleError(error: unknown, fallback: string): string {
@@ -82,6 +143,9 @@ function visibleError(error: unknown, fallback: string): string {
 
 async function loadDetail(preserveMessage = false) {
   clearStatusTimer()
+  retireStatusRequest()
+  publicationAttempts = 0
+  publicationState.value = 'none'
   generation += 1
   const currentGeneration = generation
   controller?.abort()
@@ -102,7 +166,8 @@ async function loadDetail(preserveMessage = false) {
     const result = await queries.detail(identity.queryId, identity.attempt, request.signal)
     if (!current(currentGeneration, request)) return
     job.value = result
-    scheduleStatus(currentGeneration, request)
+    updatePublicationState()
+    scheduleStatus(currentGeneration)
   } catch (error) {
     if (current(currentGeneration, request)) errorMessage.value = visibleError(error, '任务详情加载失败')
   } finally {
@@ -179,10 +244,13 @@ async function downloadResult() {
 }
 
 watch(() => route.fullPath, () => void loadDetail(), { immediate: true })
+onMounted(() => document.addEventListener('visibilitychange', handleVisibilityChange))
 onBeforeUnmount(() => {
   generation += 1
   clearStatusTimer()
+  retireStatusRequest()
   controller?.abort()
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   for (const url of [...objectUrls.keys()]) revokeObjectUrl(url)
 })
 </script>
@@ -206,11 +274,13 @@ onBeforeUnmount(() => {
         <div v-if="job.failureCode"><dt>失败摘要</dt><dd>{{ job.failureCode }}</dd></div>
       </dl>
       <div class="actions">
-        <button type="button" :disabled="job.terminal || actionBusy" @click="refreshStatusNow">刷新状态</button>
+        <button type="button" :disabled="actionBusy" @click="refreshStatusNow">刷新状态</button>
         <button type="button" :disabled="job.terminal || actionBusy" @click="cancelTask">取消任务</button>
         <button type="button" class="primary" :disabled="!job.downloadable || actionBusy" @click="downloadResult">下载结果</button>
       </div>
       <p v-if="job.terminal" class="hint">任务已进入终态，不能取消。</p>
+      <p v-if="publicationState === 'waiting'" class="hint" aria-live="polite">结果正在发布；页面每 5 秒自动重试，最多持续 60 秒。</p>
+      <p v-else-if="publicationState === 'expired'" class="hint" aria-live="polite">结果仍不可下载，自动重试已结束；可手动刷新状态。</p>
     </article>
   </section>
 </template>

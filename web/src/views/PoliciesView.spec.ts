@@ -141,28 +141,83 @@ describe('PoliciesView', () => {
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0)
   })
 
-  it('does not let an older save response replace an explicitly reloaded version', async () => {
-    const staleSave = deferred<Response>()
-    let staleSignal: AbortSignal | undefined
+  it('locks all editing and list switching during save and keeps a 409 visible', async () => {
+    const pendingSave = deferred<Response>()
     fetchMock
-      .mockResolvedValueOnce(jsonResponse(200, [policy({ version: 1 })]))
-      .mockImplementationOnce(async (_input, init) => {
-        staleSignal = init?.signal ?? undefined
-        return staleSave.promise
-      })
-      .mockResolvedValueOnce(jsonResponse(200, [policy({ version: 2, exportAllowed: true })]))
+      .mockResolvedValueOnce(jsonResponse(200, [
+        policy({ version: 1 }),
+        policy({ qualifiedTable: 'lake.analytics.customers', version: 4 }),
+      ]))
+      .mockImplementationOnce(async () => pendingSave.promise)
     renderView()
     await fireEvent.click(await screen.findByRole('button', { name: '编辑 lake.analytics.orders' }))
     await fireEvent.click(screen.getByRole('button', { name: '保存策略' }))
-    await waitFor(() => expect(staleSignal).toBeDefined())
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+
+    const lockedControls = [
+      screen.getByRole('button', { name: '刷新策略' }),
+      screen.getByRole('button', { name: '清空' }),
+      screen.getByLabelText('Catalog'),
+      screen.getByRole('button', { name: '编辑 lake.analytics.orders' }),
+      screen.getByRole('button', { name: '删除 lake.analytics.orders' }),
+      screen.getByRole('button', { name: '编辑 lake.analytics.customers' }),
+      screen.getByRole('button', { name: '删除 lake.analytics.customers' }),
+    ] as HTMLButtonElement[]
+    for (const control of lockedControls) expect(control.disabled).toBe(true)
+
+    await fireEvent.click(screen.getByRole('button', { name: '编辑 lake.analytics.customers' }))
     await fireEvent.click(screen.getByRole('button', { name: '刷新策略' }))
+    expect((screen.getByLabelText('Table') as HTMLInputElement).value).toBe('orders')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
 
-    expect(staleSignal?.aborted).toBe(true)
-    expect(await screen.findByText('版本 2')).not.toBeNull()
-    staleSave.resolve(jsonResponse(200, policy({ version: 3 })))
-    await new Promise((resolve) => window.setTimeout(resolve, 0))
+    pendingSave.resolve(jsonResponse(409, { code: 'CONFLICT', message: 'Request conflicts with current state' }))
+    expect((await screen.findByRole('alert')).textContent).toContain('策略已被其他操作修改')
+    expect((screen.getByLabelText('Table') as HTMLInputElement).value).toBe('orders')
+    expect((screen.getByRole('button', { name: '刷新策略' }) as HTMLButtonElement).disabled).toBe(false)
+  })
 
-    expect(screen.getByText('版本 2')).not.toBeNull()
-    expect(screen.queryByText('版本 3')).toBeNull()
+  it('locks all editing and list switching during delete', async () => {
+    const pendingDelete = deferred<Response>()
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, [
+        policy(),
+        policy({ qualifiedTable: 'lake.analytics.customers', version: 4 }),
+      ]))
+      .mockImplementationOnce(async () => pendingDelete.promise)
+    renderView()
+    await fireEvent.click(await screen.findByRole('button', { name: '删除 lake.analytics.orders' }))
+    await fireEvent.click(screen.getByRole('button', { name: '确认删除' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+
+    expect((screen.getByRole('button', { name: '刷新策略' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByLabelText('Catalog') as HTMLInputElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '编辑 lake.analytics.customers' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '删除 lake.analytics.customers' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '保留策略' }) as HTMLButtonElement).disabled).toBe(true)
+
+    pendingDelete.resolve(jsonResponse(200, policy()))
+    expect(await screen.findByText('策略已删除')).not.toBeNull()
+    expect(screen.queryByText('lake.analytics.orders')).toBeNull()
+  })
+
+  it('locks all editing and list switching during reload', async () => {
+    const pendingReload = deferred<Response>()
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, [policy({ version: 7 })]))
+      .mockImplementationOnce(async () => pendingReload.promise)
+    renderView()
+    await screen.findByText('版本 7')
+    await fireEvent.click(screen.getByRole('button', { name: '刷新策略' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+
+    expect((screen.getByRole('button', { name: '刷新策略' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '清空' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByLabelText('Catalog') as HTMLInputElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '编辑 lake.analytics.orders' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '删除 lake.analytics.orders' }) as HTMLButtonElement).disabled).toBe(true)
+
+    pendingReload.resolve(jsonResponse(200, [policy({ version: 8, exportAllowed: true })]))
+    expect(await screen.findByText('版本 8')).not.toBeNull()
+    expect((screen.getByRole('button', { name: '刷新策略' }) as HTMLButtonElement).disabled).toBe(false)
   })
 })

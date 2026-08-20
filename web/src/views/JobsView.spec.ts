@@ -8,6 +8,7 @@ import JobsView from './JobsView.vue'
 
 const createObjectUrlDescriptor = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
 const revokeObjectUrlDescriptor = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
+const visibilityStateDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState')
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -40,9 +41,13 @@ function deferred<T>() {
 }
 
 async function flushUi() {
-  await Promise.resolve()
-  await Promise.resolve()
+  for (let turn = 0; turn < 8; turn += 1) await Promise.resolve()
   await nextTick()
+}
+
+function setVisibility(state: DocumentVisibilityState) {
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: state })
+  document.dispatchEvent(new Event('visibilitychange'))
 }
 
 async function renderDetail(queryId: string, attempt = 0) {
@@ -73,6 +78,8 @@ describe('JobsView', () => {
     else Object.defineProperty(URL, 'createObjectURL', createObjectUrlDescriptor)
     if (revokeObjectUrlDescriptor === undefined) Reflect.deleteProperty(URL, 'revokeObjectURL')
     else Object.defineProperty(URL, 'revokeObjectURL', revokeObjectUrlDescriptor)
+    if (visibilityStateDescriptor === undefined) Reflect.deleteProperty(document, 'visibilityState')
+    else Object.defineProperty(document, 'visibilityState', visibilityStateDescriptor)
   })
 
   it('ignores an older list refresh and never renders undeclared internal fields', async () => {
@@ -146,6 +153,8 @@ describe('JobDetailView', () => {
     else Object.defineProperty(URL, 'createObjectURL', createObjectUrlDescriptor)
     if (revokeObjectUrlDescriptor === undefined) Reflect.deleteProperty(URL, 'revokeObjectURL')
     else Object.defineProperty(URL, 'revokeObjectURL', revokeObjectUrlDescriptor)
+    if (visibilityStateDescriptor === undefined) Reflect.deleteProperty(document, 'visibilityState')
+    else Object.defineProperty(document, 'visibilityState', visibilityStateDescriptor)
   })
 
   it('keeps cancellation disabled for every terminal state', async () => {
@@ -158,6 +167,7 @@ describe('JobDetailView', () => {
       })))
       const view = await renderDetail('11111111-1111-4111-8111-111111111111')
       expect((await screen.findByRole('button', { name: '取消任务' }) as HTMLButtonElement).disabled).toBe(true)
+      expect((screen.getByRole('button', { name: '刷新状态' }) as HTMLButtonElement).disabled).toBe(false)
       view.unmount()
     }
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
@@ -264,6 +274,186 @@ describe('JobDetailView', () => {
     await flushUi()
     expect(screen.queryByText('FAILED')).toBeNull()
     expect(screen.getByText('FINISHED')).not.toBeNull()
+  })
+
+  it('lets only the latest same-route status request publish or reopen cancellation', async () => {
+    vi.useFakeTimers()
+    const oldStatus = deferred<Response>()
+    let oldSignal: AbortSignal | undefined
+    let statusRequests = 0
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input).includes('/status')) {
+        statusRequests += 1
+        if (statusRequests === 1) {
+          oldSignal = init?.signal ?? undefined
+          return oldStatus.promise
+        }
+        return jsonResponse(200, job({ status: 'FINISHED', terminal: true, downloadable: true }))
+      }
+      return jsonResponse(200, job())
+    })
+
+    const view = await renderDetail('11111111-1111-4111-8111-111111111111')
+    await flushUi()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(statusRequests).toBe(1)
+    await fireEvent.click(screen.getByRole('button', { name: '刷新状态' }))
+    await flushUi()
+
+    expect(screen.getByText('FINISHED')).not.toBeNull()
+    expect(oldSignal?.aborted).toBe(true)
+    oldStatus.resolve(jsonResponse(200, job({ status: 'RUNNING', terminal: false, downloadable: false })))
+    await flushUi()
+
+    expect(screen.queryByText('RUNNING')).toBeNull()
+    expect(screen.getByText('FINISHED')).not.toBeNull()
+    expect((screen.getByRole('button', { name: '取消任务' }) as HTMLButtonElement).disabled).toBe(true)
+    view.unmount()
+  })
+
+  it('aborts while hidden, refreshes once when visible, and resumes one timer policy', async () => {
+    vi.useFakeTimers()
+    const hiddenRequest = deferred<Response>()
+    let hiddenSignal: AbortSignal | undefined
+    let statusRequests = 0
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input).includes('/status')) {
+        statusRequests += 1
+        if (statusRequests === 1) {
+          hiddenSignal = init?.signal ?? undefined
+          return hiddenRequest.promise
+        }
+        return jsonResponse(200, job())
+      }
+      return jsonResponse(200, job())
+    })
+
+    const view = await renderDetail('11111111-1111-4111-8111-111111111111')
+    await flushUi()
+    await fireEvent.click(screen.getByRole('button', { name: '刷新状态' }))
+    await flushUi()
+    expect(statusRequests).toBe(1)
+
+    setVisibility('hidden')
+    expect(hiddenSignal?.aborted).toBe(true)
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(statusRequests).toBe(1)
+
+    setVisibility('visible')
+    await flushUi()
+    expect(statusRequests).toBe(2)
+    await vi.advanceTimersByTimeAsync(9_999)
+    expect(statusRequests).toBe(2)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushUi()
+    expect(statusRequests).toBe(3)
+    view.unmount()
+  })
+
+  it('removes visibility work, timers, and in-flight status requests on unmount', async () => {
+    vi.useFakeTimers()
+    const pendingStatus = deferred<Response>()
+    let pendingSignal: AbortSignal | undefined
+    let statusRequests = 0
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input).includes('/status')) {
+        statusRequests += 1
+        pendingSignal = init?.signal ?? undefined
+        return pendingStatus.promise
+      }
+      return jsonResponse(200, job())
+    })
+
+    const view = await renderDetail('11111111-1111-4111-8111-111111111111')
+    await flushUi()
+    await fireEvent.click(screen.getByRole('button', { name: '刷新状态' }))
+    await flushUi()
+    expect(statusRequests).toBe(1)
+
+    view.unmount()
+    expect(pendingSignal?.aborted).toBe(true)
+    setVisibility('hidden')
+    setVisibility('visible')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(statusRequests).toBe(1)
+  })
+
+  it('bounds FINISHED result publication rechecks to twelve attempts over sixty seconds', async () => {
+    vi.useFakeTimers()
+    let statusRequests = 0
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input).includes('/status')) statusRequests += 1
+      return jsonResponse(200, job({ status: 'FINISHED', terminal: true, downloadable: false }))
+    })
+
+    const view = await renderDetail('11111111-1111-4111-8111-111111111111')
+    await flushUi()
+    expect(screen.getByText(/结果正在发布/)).not.toBeNull()
+    expect((screen.getByRole('button', { name: '取消任务' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '刷新状态' }) as HTMLButtonElement).disabled).toBe(false)
+
+    for (let attempt = 1; attempt <= 12; attempt += 1) {
+      await vi.advanceTimersByTimeAsync(5_000)
+      await flushUi()
+      expect(statusRequests).toBe(attempt)
+    }
+
+    expect(screen.queryByText(/结果正在发布/)).toBeNull()
+    expect(screen.getByText(/自动重试已结束/)).not.toBeNull()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(statusRequests).toBe(12)
+    view.unmount()
+  })
+
+  it('stops publication rechecks as soon as the FINISHED result is downloadable', async () => {
+    vi.useFakeTimers()
+    let statusRequests = 0
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input).includes('/status')) {
+        statusRequests += 1
+        return jsonResponse(200, job({ status: 'FINISHED', terminal: true, downloadable: true }))
+      }
+      return jsonResponse(200, job({ status: 'FINISHED', terminal: true, downloadable: false }))
+    })
+
+    const view = await renderDetail('11111111-1111-4111-8111-111111111111')
+    await flushUi()
+    expect(screen.getByText(/结果正在发布/)).not.toBeNull()
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flushUi()
+
+    expect(statusRequests).toBe(1)
+    expect((screen.getByRole('button', { name: '下载结果' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.queryByText(/结果正在发布|自动重试已结束/)).toBeNull()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(statusRequests).toBe(1)
+    view.unmount()
+  })
+
+  it('stops publication rechecks when the task changes to another terminal state', async () => {
+    vi.useFakeTimers()
+    let statusRequests = 0
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input).includes('/status')) {
+        statusRequests += 1
+        return jsonResponse(200, job({ status: 'FAILED', terminal: true, failureCode: 'FAILED' }))
+      }
+      return jsonResponse(200, job({ status: 'FINISHED', terminal: true, downloadable: false }))
+    })
+
+    const view = await renderDetail('11111111-1111-4111-8111-111111111111')
+    await flushUi()
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flushUi()
+
+    expect(statusRequests).toBe(1)
+    expect(screen.getAllByText('FAILED')).toHaveLength(2)
+    expect(screen.queryByText(/结果正在发布|自动重试已结束/)).toBeNull()
+    expect((screen.getByRole('button', { name: '取消任务' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '刷新状态' }) as HTMLButtonElement).disabled).toBe(false)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(statusRequests).toBe(1)
+    view.unmount()
   })
 
   it('does not continue an old download after navigating to another job', async () => {

@@ -2,8 +2,13 @@ import type { Pinia } from 'pinia'
 import { createRouter, createWebHistory, type RouterHistory } from 'vue-router'
 import AppLayout from '../layouts/AppLayout.vue'
 import { useAuthStore } from '../stores/auth'
+import AuditView from '../views/AuditView.vue'
+import DashboardView from '../views/DashboardView.vue'
+import JobDetailView from '../views/JobDetailView.vue'
+import JobsView from '../views/JobsView.vue'
 import LoginView from '../views/LoginView.vue'
 import MetadataView from '../views/MetadataView.vue'
+import PoliciesView from '../views/PoliciesView.vue'
 import SqlWorkbenchView from '../views/SqlWorkbenchView.vue'
 
 export function safeInternalRedirect(value: unknown): string | null {
@@ -44,8 +49,13 @@ export function createAppRouter(pinia: Pinia, history: RouterHistory = createWeb
         meta: { requiresAuth: true },
         children: [
           { path: '', name: 'home', component: { template: '<p>欢迎使用 Paimon Gateway</p>' } },
+          { path: 'dashboard', name: 'dashboard', component: DashboardView },
           { path: 'metadata', name: 'metadata', component: MetadataView },
           { path: 'sql', name: 'sql', component: SqlWorkbenchView },
+          { path: 'jobs', name: 'jobs', component: JobsView },
+          { path: 'jobs/:queryId', name: 'job-detail', component: JobDetailView },
+          { path: 'policies', name: 'policies', component: PoliciesView },
+          { path: 'audit', name: 'audit', component: AuditView },
         ],
       },
       { path: '/:pathMatch(.*)*', redirect: '/' },

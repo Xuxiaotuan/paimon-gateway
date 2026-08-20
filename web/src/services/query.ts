@@ -24,6 +24,14 @@ export interface QueryStatusResult {
   failureCode?: string
 }
 
+export interface QuerySummary extends QueryStatusResult {
+  intent: QueryIntent
+  catalog: string
+  schema: string
+  exportFormat: ExportFormat
+  createdAt: string
+}
+
 interface DownloadGrant {
   downloadUrl: string
   expiresAt: string
@@ -63,10 +71,45 @@ function parseStatus(value: unknown): QueryStatusResult {
     || typeof value.updatedAt !== 'string'
     || typeof value.terminal !== 'boolean'
     || typeof value.downloadable !== 'boolean'
-    || (value.failureCode !== undefined && typeof value.failureCode !== 'string')) {
+    || (value.failureCode != null && typeof value.failureCode !== 'string')) {
     throw new Error('任务状态响应格式无效')
   }
-  return value as unknown as QueryStatusResult
+  return {
+    queryId: value.queryId,
+    attempt: value.attempt,
+    status: value.status as QueryStatus,
+    updatedAt: value.updatedAt,
+    terminal: value.terminal,
+    downloadable: value.downloadable,
+    failureCode: typeof value.failureCode === 'string' ? value.failureCode : undefined,
+  }
+}
+
+function parseSummary(value: unknown): QuerySummary {
+  const status = parseStatus(value)
+  if (!isRecord(value)
+    || !['PREVIEW', 'EXPORT'].includes(String(value.intent))
+    || typeof value.catalog !== 'string'
+    || typeof value.schema !== 'string'
+    || !['CSV', 'PARQUET'].includes(String(value.exportFormat))
+    || typeof value.createdAt !== 'string') {
+    throw new Error('任务摘要响应格式无效')
+  }
+  return {
+    ...status,
+    intent: value.intent as QueryIntent,
+    catalog: value.catalog,
+    schema: value.schema,
+    exportFormat: value.exportFormat as ExportFormat,
+    createdAt: value.createdAt,
+  }
+}
+
+function parseSummaries(value: unknown): QuerySummary[] {
+  if (!Array.isArray(value) || value.length > 500) {
+    throw new Error('任务列表响应格式无效')
+  }
+  return value.map(parseSummary)
 }
 
 function parseGrant(value: unknown): DownloadGrant {
@@ -227,6 +270,19 @@ async function readPreviewResponse(response: Response, signal: AbortSignal): Pro
 }
 
 export function createQueryClient(fetcher: AuthenticatedFetch, absoluteFetcher: AuthenticatedAbsoluteFetch) {
+  async function list(signal: AbortSignal): Promise<QuerySummary[]> {
+    const response = await fetcher('/api/queries?limit=100', { signal })
+    return parseSummaries(await responseJson(response))
+  }
+
+  async function detail(queryId: string, attempt: number, signal: AbortSignal): Promise<QuerySummary> {
+    const response = await fetcher(
+      `/api/queries/${encodeURIComponent(queryId)}?attempt=${encodeURIComponent(String(attempt))}`,
+      { signal },
+    )
+    return parseSummary(await responseJson(response))
+  }
+
   async function submit(request: SubmitQuery, idempotencyKey: string, signal: AbortSignal): Promise<string> {
     const response = await fetcher('/api/queries', {
       method: 'POST',
@@ -243,8 +299,11 @@ export function createQueryClient(fetcher: AuthenticatedFetch, absoluteFetcher: 
     return parseSubmission(await responseJson(response))
   }
 
-  async function status(queryId: string, signal: AbortSignal): Promise<QueryStatusResult> {
-    const response = await fetcher(`/api/queries/${encodeURIComponent(queryId)}/status?attempt=0`, { signal })
+  async function status(queryId: string, signal: AbortSignal, attempt = 0): Promise<QueryStatusResult> {
+    const response = await fetcher(
+      `/api/queries/${encodeURIComponent(queryId)}/status?attempt=${encodeURIComponent(String(attempt))}`,
+      { signal },
+    )
     return parseStatus(await responseJson(response))
   }
 
@@ -262,8 +321,19 @@ export function createQueryClient(fetcher: AuthenticatedFetch, absoluteFetcher: 
     )
   }
 
-  async function grant(queryId: string, signal: AbortSignal): Promise<DownloadGrant> {
-    const response = await fetcher(`/api/queries/${encodeURIComponent(queryId)}/download?attempt=0`, { signal })
+  async function cancel(queryId: string, attempt: number, signal: AbortSignal): Promise<void> {
+    const response = await fetcher(
+      `/api/queries/${encodeURIComponent(queryId)}/cancel?attempt=${encodeURIComponent(String(attempt))}`,
+      { method: 'POST', signal },
+    )
+    if (response.status !== 202) throw await apiError(response)
+  }
+
+  async function grant(queryId: string, signal: AbortSignal, attempt = 0): Promise<DownloadGrant> {
+    const response = await fetcher(
+      `/api/queries/${encodeURIComponent(queryId)}/download?attempt=${encodeURIComponent(String(attempt))}`,
+      { signal },
+    )
     return parseGrant(await responseJson(response))
   }
 
@@ -279,5 +349,5 @@ export function createQueryClient(fetcher: AuthenticatedFetch, absoluteFetcher: 
     return readPreviewResponse(await download(downloadUrl, signal), signal)
   }
 
-  return { submit, pollStatus, grant, download, preview }
+  return { list, detail, submit, status, pollStatus, cancel, grant, download, preview }
 }

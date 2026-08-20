@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: paimon-gateway
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - shared-results-pvc.yaml
+  - postgresql.yaml
+  - gravitino.yaml
+  - rbac.yaml
+  - gateway-api.yaml
+  - gateway-web.yaml
+  - flink-session.yaml
+  - ingress.yaml
+  - network-policies.yaml
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: paimon-gateway
+    includeSelectors: false

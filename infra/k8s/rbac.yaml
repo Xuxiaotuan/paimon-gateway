@@ -1,0 +1,57 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gateway-flink-resources
+  namespace: paimon-gateway
+rules:
+  - apiGroups: ["flink.apache.org"]
+    resources: ["flinksessionjobs", "flinkdeployments"]
+    verbs: ["create", "update", "patch", "delete", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gateway-flink-resources
+  namespace: paimon-gateway
+subjects:
+  - kind: ServiceAccount
+    name: gateway-api
+    namespace: paimon-gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gateway-flink-resources
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: flink-runtime
+  namespace: paimon-gateway
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: flink-runtime
+  namespace: paimon-gateway
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps", "services"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: flink-runtime
+  namespace: paimon-gateway
+subjects:
+  - kind: ServiceAccount
+    name: flink-runtime
+    namespace: paimon-gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: flink-runtime

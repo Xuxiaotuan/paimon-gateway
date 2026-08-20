@@ -4,10 +4,9 @@ import { ApiRequestError } from '../services/http'
 import { createMetadataClient, type GridData, type MetadataItem } from '../services/metadata'
 import {
   createQueryClient,
-  parsePreview,
   type ExportFormat,
   type QueryIntent,
-  type QueryStatusResult,
+  type SubmitQuery,
 } from '../services/query'
 import { useAuthStore } from '../stores/auth'
 
@@ -31,6 +30,21 @@ const preview = ref<GridData | null>(null)
 let schemaController: AbortController | null = null
 let queryController: AbortController | null = null
 let queryGeneration = 0
+const pendingObjectUrls = new Map<string, number | null>()
+
+function revokeObjectUrl(objectUrl: string) {
+  if (!pendingObjectUrls.has(objectUrl)) return
+  const timer = pendingObjectUrls.get(objectUrl)
+  if (timer !== null && timer !== undefined) window.clearTimeout(timer)
+  pendingObjectUrls.delete(objectUrl)
+  URL.revokeObjectURL(objectUrl)
+}
+
+function scheduleObjectUrlRevocation(objectUrl: string) {
+  if (!pendingObjectUrls.has(objectUrl)) return
+  const timer = window.setTimeout(() => revokeObjectUrl(objectUrl), 0)
+  pendingObjectUrls.set(objectUrl, timer)
+}
 
 function visibleError(error: unknown, fallback: string): string {
   if (error instanceof ApiRequestError) return error.message
@@ -94,42 +108,40 @@ function isCurrent(generation: number, controller: AbortController): boolean {
 }
 
 async function finishResult(
-  intent: QueryIntent,
+  request: SubmitQuery,
   queryId: string,
   controller: AbortController,
   active: () => boolean,
 ) {
   const grant = await queries.grant(queryId, controller.signal)
   if (!active()) return
-  const response = await queries.download(grant.downloadUrl, controller.signal)
-  if (intent === 'PREVIEW') {
-    let body: unknown
-    try {
-      body = await response.json()
-    } catch (cause) {
-      throw new Error('预览结果格式无效', { cause })
-    }
-    const result = parsePreview(body)
+  if (request.intent === 'PREVIEW') {
+    const result = await queries.preview(grant.downloadUrl, controller.signal)
     if (!active()) return
     preview.value = result
     notice.value = preview.value.rows.length === 0 ? '查询完成，暂无数据' : '查询完成'
     return
   }
 
+  const response = await queries.download(grant.downloadUrl, controller.signal)
   const blob = await response.blob()
   if (!active()) return
   if (blob.size === 0) throw new Error('导出结果为空')
   const objectUrl = URL.createObjectURL(blob)
+  pendingObjectUrls.set(objectUrl, null)
   try {
     const anchor = document.createElement('a')
     anchor.href = objectUrl
-    anchor.download = `query-${queryId}.${exportFormat.value.toLowerCase()}`
+    anchor.download = `query-${queryId}.${request.exportFormat.toLowerCase()}`
     anchor.hidden = true
     document.body.appendChild(anchor)
-    anchor.click()
-    anchor.remove()
+    try {
+      anchor.click()
+    } finally {
+      anchor.remove()
+    }
   } finally {
-    URL.revokeObjectURL(objectUrl)
+    scheduleObjectUrlRevocation(objectUrl)
   }
   notice.value = '导出文件已开始下载'
 }
@@ -147,7 +159,7 @@ async function run(intent: QueryIntent) {
   errorMessage.value = ''
   notice.value = ''
   preview.value = null
-  const request = {
+  const request: SubmitQuery = {
     intent,
     catalog: selectedCatalog.value,
     schema: selectedSchema.value,
@@ -170,7 +182,7 @@ async function run(intent: QueryIntent) {
       errorMessage.value = terminal.failureCode ?? terminal.status
       return
     }
-    await finishResult(intent, queryId, controller, () => isCurrent(generation, controller))
+    await finishResult(request, queryId, controller, () => isCurrent(generation, controller))
   } catch (error) {
     if (isCurrent(generation, controller)) {
       errorMessage.value = visibleError(error, '查询执行失败，请稍后重试')
@@ -186,6 +198,7 @@ onBeforeUnmount(() => {
   schemaController?.abort()
   queryGeneration += 1
   queryController?.abort()
+  for (const objectUrl of [...pendingObjectUrls.keys()]) revokeObjectUrl(objectUrl)
 })
 </script>
 

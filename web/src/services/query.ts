@@ -1,4 +1,4 @@
-import { apiError, pollUntil, responseJson } from './http'
+import { apiError, pollWithBackoff, responseJson } from './http'
 import type { AuthenticatedFetch, GridData } from './metadata'
 
 export type QueryIntent = 'PREVIEW' | 'EXPORT'
@@ -35,6 +35,13 @@ const QUERY_STATUSES = new Set<QueryStatus>([
   'CREATED', 'ANALYZING', 'REJECTED', 'SUBMITTED', 'RUNNING',
   'FINISHED', 'FAILED', 'CANCELLED', 'TIMEOUT', 'CLEANED',
 ])
+const MAX_PREVIEW_BODY_BYTES = 2 * 1_024 * 1_024
+const MAX_PREVIEW_TEXT_LENGTH = 256
+const MAX_PREVIEW_CELLS = 100_000
+const MAX_PREVIEW_CELL_BYTES = 32 * 1_024
+const MAX_PREVIEW_RENDER_BYTES = 2 * 1_024 * 1_024
+const MAX_PREVIEW_DEPTH = 8
+const utf8 = new TextEncoder()
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
@@ -81,16 +88,141 @@ export function parsePreview(value: unknown): GridData {
     || value.columns.length > 256
     || value.types.length !== value.columns.length
     || value.rows.length > 1_000
-    || !value.columns.every((column) => typeof column === 'string')
-    || !value.types.every((type) => typeof type === 'string')
+    || !value.columns.every(validHeading)
+    || !value.types.every(validHeading)
     || !value.rows.every((row) => Array.isArray(row) && row.length === value.columns.length)) {
     throw new Error('预览结果格式无效')
+  }
+  let renderBytes = [...value.columns, ...value.types]
+    .reduce((total, text) => total + utf8.encode(text as string).byteLength, 0)
+  let cells = 0
+  for (const row of value.rows) {
+    cells += row.length
+    if (cells > MAX_PREVIEW_CELLS) throw invalidPreview()
+    for (const cell of row) {
+      validateJsonCell(cell, 0, new Set<object>())
+      const cellBytes = utf8.encode(cellText(cell)).byteLength
+      if (cellBytes > MAX_PREVIEW_CELL_BYTES) throw invalidPreview()
+      renderBytes += cellBytes
+      if (renderBytes > MAX_PREVIEW_RENDER_BYTES) throw invalidPreview()
+    }
   }
   return {
     columns: [...value.columns] as string[],
     types: [...value.types] as string[],
     rows: value.rows.map((row) => [...row]),
     truncated: value.truncated,
+  }
+}
+
+function validHeading(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= MAX_PREVIEW_TEXT_LENGTH
+}
+
+function validateJsonCell(value: unknown, depth: number, ancestors: Set<object>): void {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw invalidPreview()
+    return
+  }
+  if (typeof value !== 'object' || depth >= MAX_PREVIEW_DEPTH) throw invalidPreview()
+  const object = value as object
+  if (ancestors.has(object)) throw invalidPreview()
+  const prototype = Object.getPrototypeOf(object)
+  if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null) throw invalidPreview()
+  if (Object.getOwnPropertySymbols(object).length > 0) throw invalidPreview()
+  ancestors.add(object)
+  try {
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index += 1) {
+        if (!Object.hasOwn(value, index)) throw invalidPreview()
+        validateJsonCell(value[index], depth + 1, ancestors)
+      }
+    } else {
+      for (const cell of Object.values(value)) validateJsonCell(cell, depth + 1, ancestors)
+    }
+  } finally {
+    ancestors.delete(object)
+  }
+}
+
+function cellText(value: unknown): string {
+  if (value === null) return 'NULL'
+  if (typeof value === 'object') {
+    const serialized = JSON.stringify(value)
+    if (serialized === undefined) throw invalidPreview()
+    return serialized
+  }
+  return String(value)
+}
+
+function invalidPreview(cause?: unknown): Error {
+  return cause === undefined
+    ? new Error('预览结果格式无效')
+    : new Error('预览结果格式无效', { cause })
+}
+
+function isJsonContentType(value: string | null): boolean {
+  if (value === null) return false
+  const mediaType = value.split(';', 1)[0].trim().toLowerCase()
+  return mediaType === 'application/json'
+    || /^application\/[a-z0-9!#$&^_.+-]+\+json$/.test(mediaType)
+}
+
+function cancelBody(response: Response): void {
+  void response.body?.cancel().catch(() => {
+    // Rejection still fails closed even if the transport cannot be cancelled.
+  })
+}
+
+async function readPreviewResponse(response: Response, signal: AbortSignal): Promise<GridData> {
+  if (!isJsonContentType(response.headers.get('Content-Type'))) {
+    cancelBody(response)
+    throw invalidPreview()
+  }
+  const declaredLength = response.headers.get('Content-Length')
+  if (declaredLength !== null
+    && (!/^\d+$/.test(declaredLength.trim()) || Number(declaredLength) > MAX_PREVIEW_BODY_BYTES)) {
+    cancelBody(response)
+    throw invalidPreview()
+  }
+  if (response.body === null) throw invalidPreview()
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  try {
+    while (true) {
+      if (signal.aborted) {
+        await reader.cancel(signal.reason)
+        throw signal.reason
+      }
+      const chunk = await reader.read()
+      if (chunk.done) break
+      size += chunk.value.byteLength
+      if (size > MAX_PREVIEW_BODY_BYTES) {
+        await reader.cancel()
+        throw invalidPreview()
+      }
+      chunks.push(chunk.value)
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message === '预览结果格式无效') throw error
+    throw invalidPreview(error)
+  } finally {
+    reader.releaseLock()
+  }
+  const bytes = new Uint8Array(size)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  try {
+    const body = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    return parsePreview(JSON.parse(body) as unknown)
+  } catch (error) {
+    if (error instanceof Error && error.message === '预览结果格式无效') throw error
+    throw invalidPreview(error)
   }
 }
 
@@ -121,8 +253,8 @@ export function createQueryClient(fetcher: AuthenticatedFetch, absoluteFetcher: 
     signal: AbortSignal,
     onStatus: (status: QueryStatusResult) => void,
   ): Promise<QueryStatusResult> {
-    return pollUntil(
-      () => status(queryId, signal),
+    return pollWithBackoff(
+      (pollSignal) => status(queryId, pollSignal),
       (result) => result.terminal,
       signal,
       '任务状态轮询超时',
@@ -143,5 +275,9 @@ export function createQueryClient(fetcher: AuthenticatedFetch, absoluteFetcher: 
     return response
   }
 
-  return { submit, pollStatus, grant, download }
+  async function preview(downloadUrl: string, signal: AbortSignal): Promise<GridData> {
+    return readPreviewResponse(await download(downloadUrl, signal), signal)
+  }
+
+  return { submit, pollStatus, grant, download, preview }
 }

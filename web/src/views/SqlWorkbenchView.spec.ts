@@ -4,6 +4,9 @@ import { nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import SqlWorkbenchView from './SqlWorkbenchView.vue'
 
+const createObjectUrlDescriptor = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
+const revokeObjectUrlDescriptor = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
+
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -69,6 +72,10 @@ describe('SqlWorkbenchView', () => {
     vi.useRealTimers()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+    if (createObjectUrlDescriptor === undefined) Reflect.deleteProperty(URL, 'createObjectURL')
+    else Object.defineProperty(URL, 'createObjectURL', createObjectUrlDescriptor)
+    if (revokeObjectUrlDescriptor === undefined) Reflect.deleteProperty(URL, 'revokeObjectURL')
+    else Object.defineProperty(URL, 'revokeObjectURL', revokeObjectUrlDescriptor)
   })
 
   it('submits an exact authority-free preview request and prevents duplicate submission', async () => {
@@ -118,12 +125,14 @@ describe('SqlWorkbenchView', () => {
 
   it('polls to FINISHED and fetches a bounded preview with bearer authentication', async () => {
     let statusCalls = 0
+    let completedStatusSignal: AbortSignal | undefined
     const signedUrl = `${window.location.origin}/api/query-results/download?token=signed-preview`
-    const { fetchMock } = await renderReady(async (input) => {
+    const { fetchMock } = await renderReady(async (input, init) => {
       const url = urlOf(input)
       if (url === '/api/queries') return jsonResponse(202, { queryId: 'query-preview' })
       if (url.includes('/query-preview/status?attempt=0')) {
         statusCalls += 1
+        completedStatusSignal = init?.signal ?? undefined
         return jsonResponse(200, {
           queryId: 'query-preview', attempt: 0,
           status: statusCalls === 1 ? 'RUNNING' : 'FINISHED',
@@ -158,6 +167,8 @@ describe('SqlWorkbenchView', () => {
       signal: expect.any(AbortSignal),
     })
     expect(document.querySelector(`a[href="${signedUrl}"]`)).toBeNull()
+    await vi.advanceTimersByTimeAsync(300_001)
+    expect(completedStatusSignal?.aborted).toBe(false)
   })
 
   it('does not let an older query response overwrite a newer result', async () => {
@@ -204,9 +215,20 @@ describe('SqlWorkbenchView', () => {
   })
 
   it('does not publish an older downloaded preview after a newer query finishes', async () => {
-    const stalePreview = deferred<unknown>()
-    const staleResponse = jsonResponse(200, {})
-    const staleJson = vi.spyOn(staleResponse, 'json').mockReturnValue(stalePreview.promise)
+    const stalePreview = deferred<ReadableStreamReadResult<Uint8Array>>()
+    const staleResponse = new Response(null, {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+    const staleRead = vi.fn()
+      .mockImplementationOnce(() => stalePreview.promise)
+      .mockResolvedValueOnce({ done: true, value: undefined })
+    Object.defineProperty(staleResponse, 'body', {
+      configurable: true,
+      value: {
+        getReader: () => ({ read: staleRead, cancel: vi.fn(), releaseLock: vi.fn() }),
+      },
+    })
     const oldSignedUrl = `${window.location.origin}/api/query-results/download?token=old-result`
     const newSignedUrl = `${window.location.origin}/api/query-results/download?token=new-result`
     let submissions = 0
@@ -244,12 +266,15 @@ describe('SqlWorkbenchView', () => {
     })
 
     await fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
-    await waitFor(() => expect(staleJson).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(staleRead).toHaveBeenCalledTimes(1))
     await fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
     expect(await screen.findByText('new-download-result')).not.toBeNull()
 
     stalePreview.resolve({
-      columns: ['value'], types: ['STRING'], rows: [['old-download-result']], truncated: false,
+      done: false,
+      value: new TextEncoder().encode(JSON.stringify({
+        columns: ['value'], types: ['STRING'], rows: [['old-download-result']], truncated: false,
+      })),
     })
     await flushUi()
 
@@ -304,6 +329,18 @@ describe('SqlWorkbenchView', () => {
 
   it.each([
     ['invalid JSON', new Response('not-json', { status: 200, headers: { 'Content-Type': 'application/json' } })],
+    ['missing content type', new Response(JSON.stringify({
+      columns: ['value'], types: ['STRING'], rows: [['unsafe']], truncated: false,
+    }), { status: 200 })],
+    ['wrong content type', new Response(JSON.stringify({
+      columns: ['value'], types: ['STRING'], rows: [['unsafe']], truncated: false,
+    }), { status: 200, headers: { 'Content-Type': 'text/plain' } })],
+    ['oversized declared length', new Response(JSON.stringify({
+      columns: ['value'], types: ['STRING'], rows: [['unsafe']], truncated: false,
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/problem+json', 'Content-Length': String(2 * 1_024 * 1_024 + 1) },
+    })],
     ['too many rows', jsonResponse(200, {
       columns: ['value'], types: ['STRING'], rows: Array.from({ length: 1_001 }, () => ['x']), truncated: true,
     })],
@@ -331,9 +368,52 @@ describe('SqlWorkbenchView', () => {
     expect(screen.queryByRole('table', { name: '查询结果' })).toBeNull()
   })
 
+  it('cancels a preview body stream once it crosses two MiB', async () => {
+    const signedUrl = `${window.location.origin}/api/query-results/download?token=stream-limit`
+    const response = jsonResponse(200, {
+      columns: ['value'], types: ['STRING'], rows: [['old-parser-would-render']], truncated: false,
+    })
+    const cancel = vi.fn(async () => undefined)
+    const releaseLock = vi.fn()
+    const reader = {
+      read: vi.fn(async () => ({ done: false as const, value: new Uint8Array(2 * 1_024 * 1_024 + 1) })),
+      cancel,
+      releaseLock,
+    }
+    Object.defineProperty(response, 'body', {
+      configurable: true,
+      value: { getReader: () => reader },
+    })
+    await renderReady(async (input) => {
+      const url = urlOf(input)
+      if (url === '/api/queries') return jsonResponse(202, { queryId: 'query-stream-limit' })
+      if (url.includes('/query-stream-limit/status?attempt=0')) {
+        return jsonResponse(200, {
+          queryId: 'query-stream-limit', attempt: 0, status: 'FINISHED', terminal: true,
+          downloadable: true, updatedAt: '2026-08-20T01:00:00Z',
+        })
+      }
+      if (url.includes('/query-stream-limit/download?attempt=0')) {
+        return jsonResponse(200, { downloadUrl: signedUrl, expiresAt: '2026-08-20T01:10:00Z' })
+      }
+      if (url === signedUrl) return response
+      throw new Error(`Unexpected request: ${url}`)
+    })
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+
+    expect((await screen.findByRole('alert')).textContent).toContain('预览结果格式无效')
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(releaseLock).toHaveBeenCalledTimes(1)
+  })
+
   it('downloads an export through authenticated fetch and only anchors a temporary Blob URL', async () => {
     const signedUrl = `${window.location.origin}/api/query-results/download?token=signed-export`
-    const createObjectUrl = vi.fn(() => 'blob:http://localhost/export-object')
+    const objectUrlCreated = deferred<void>()
+    const createObjectUrl = vi.fn(() => {
+      objectUrlCreated.resolve()
+      return 'blob:http://localhost/export-object'
+    })
     const revokeObjectUrl = vi.fn()
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectUrl })
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectUrl })
@@ -361,8 +441,9 @@ describe('SqlWorkbenchView', () => {
       throw new Error(`Unexpected request: ${url}`)
     })
 
+    vi.useFakeTimers()
     await fireEvent.click(screen.getByRole('button', { name: 'Export' }))
-    await waitFor(() => expect(createObjectUrl).toHaveBeenCalledTimes(1))
+    await objectUrlCreated.promise
 
     expect(fetchMock).toHaveBeenCalledWith(signedUrl, {
       headers: { Authorization: 'Bearer query-token' },
@@ -371,9 +452,141 @@ describe('SqlWorkbenchView', () => {
     expect(clickedHref).toBe('blob:http://localhost/export-object')
     expect(clickedHref).not.toContain('signed-export')
     expect(clickedDownload).toBe('query-query-export.csv')
+    expect(revokeObjectUrl).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(0)
     expect(revokeObjectUrl).toHaveBeenCalledWith('blob:http://localhost/export-object')
     expect(sessionStorage.length).toBe(1)
     expect(sessionStorage.getItem('paimon-gateway.access-token')).toBe('query-token')
+  })
+
+  it('keeps the submitted export format when the selector changes during polling', async () => {
+    const status = deferred<Response>()
+    const objectUrlCreated = deferred<void>()
+    const signedUrl = `${window.location.origin}/api/query-results/download?token=snapshot-format`
+    let submittedBody: unknown
+    let clickedDownload = ''
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      value: vi.fn(() => {
+        objectUrlCreated.resolve()
+        return 'blob:http://localhost/snapshot-format'
+      }),
+    })
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() })
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function () {
+      clickedDownload = this.download
+    })
+    await renderReady(async (input, init) => {
+      const url = urlOf(input)
+      if (url === '/api/queries') {
+        submittedBody = JSON.parse(String(init?.body))
+        return jsonResponse(202, { queryId: 'query-snapshot-format' })
+      }
+      if (url.includes('/query-snapshot-format/status?attempt=0')) return status.promise
+      if (url.includes('/query-snapshot-format/download?attempt=0')) {
+        return jsonResponse(200, { downloadUrl: signedUrl, expiresAt: '2026-08-20T01:10:00Z' })
+      }
+      if (url === signedUrl) return new Response('csv-result', { status: 200 })
+      throw new Error(`Unexpected request: ${url}`)
+    })
+
+    vi.useFakeTimers()
+    await fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+    await waitFor(() => expect(submittedBody).toBeDefined())
+    await fireEvent.update(screen.getByLabelText('导出格式'), 'PARQUET')
+    status.resolve(jsonResponse(200, {
+      queryId: 'query-snapshot-format', attempt: 0, status: 'FINISHED', terminal: true,
+      downloadable: true, updatedAt: '2026-08-20T01:00:00Z',
+    }))
+
+    await objectUrlCreated.promise
+    expect(submittedBody).toMatchObject({ intent: 'EXPORT', exportFormat: 'CSV' })
+    expect(clickedDownload).toBe('query-query-snapshot-format.csv')
+    await vi.advanceTimersByTimeAsync(0)
+  })
+
+  it('revokes a pending Blob URL when the view unmounts', async () => {
+    const signedUrl = `${window.location.origin}/api/query-results/download?token=unmount-export`
+    const objectUrlCreated = deferred<void>()
+    const revokeObjectUrl = vi.fn()
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      value: vi.fn(() => {
+        objectUrlCreated.resolve()
+        return 'blob:http://localhost/unmount-export'
+      }),
+    })
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectUrl })
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+    const view = await renderReady(async (input) => {
+      const url = urlOf(input)
+      if (url === '/api/queries') return jsonResponse(202, { queryId: 'query-unmount-export' })
+      if (url.includes('/query-unmount-export/status?attempt=0')) {
+        return jsonResponse(200, {
+          queryId: 'query-unmount-export', attempt: 0, status: 'FINISHED', terminal: true,
+          downloadable: true, updatedAt: '2026-08-20T01:00:00Z',
+        })
+      }
+      if (url.includes('/query-unmount-export/download?attempt=0')) {
+        return jsonResponse(200, { downloadUrl: signedUrl, expiresAt: '2026-08-20T01:10:00Z' })
+      }
+      if (url === signedUrl) return new Response('export', { status: 200 })
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.useFakeTimers()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+    await objectUrlCreated.promise
+    expect(revokeObjectUrl).not.toHaveBeenCalled()
+
+    view.unmount()
+    expect(revokeObjectUrl).toHaveBeenCalledTimes(1)
+    expect(revokeObjectUrl).toHaveBeenCalledWith('blob:http://localhost/unmount-export')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(revokeObjectUrl).toHaveBeenCalledTimes(1)
+  })
+
+  it('removes the anchor and revokes the Blob URL after a download click error', async () => {
+    const signedUrl = `${window.location.origin}/api/query-results/download?token=click-error`
+    const objectUrlCreated = deferred<void>()
+    const revokeObjectUrl = vi.fn()
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      value: vi.fn(() => {
+        objectUrlCreated.resolve()
+        return 'blob:http://localhost/click-error'
+      }),
+    })
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectUrl })
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {
+      throw new Error('download click failed')
+    })
+    await renderReady(async (input) => {
+      const url = urlOf(input)
+      if (url === '/api/queries') return jsonResponse(202, { queryId: 'query-click-error' })
+      if (url.includes('/query-click-error/status?attempt=0')) {
+        return jsonResponse(200, {
+          queryId: 'query-click-error', attempt: 0, status: 'FINISHED', terminal: true,
+          downloadable: true, updatedAt: '2026-08-20T01:00:00Z',
+        })
+      }
+      if (url.includes('/query-click-error/download?attempt=0')) {
+        return jsonResponse(200, { downloadUrl: signedUrl, expiresAt: '2026-08-20T01:10:00Z' })
+      }
+      if (url === signedUrl) return new Response('export', { status: 200 })
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.useFakeTimers()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+    await objectUrlCreated.promise
+    await flushUi()
+
+    expect(screen.getByRole('alert').textContent).toContain('查询执行失败')
+    expect(document.querySelector('a[href="blob:http://localhost/click-error"]')).toBeNull()
+    expect(revokeObjectUrl).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(revokeObjectUrl).toHaveBeenCalledWith('blob:http://localhost/click-error')
   })
 
   it('shows a controlled message when a signed result is gone', async () => {
@@ -399,6 +612,29 @@ describe('SqlWorkbenchView', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('结果已过期或不可用')
   })
 
+  it('rejects an untrusted signed URL before sending bearer authentication', async () => {
+    const hostileUrl = 'https://attacker.example/steal?token=signed'
+    const { fetchMock } = await renderReady(async (input) => {
+      const url = urlOf(input)
+      if (url === '/api/queries') return jsonResponse(202, { queryId: 'query-hostile-url' })
+      if (url.includes('/query-hostile-url/status?attempt=0')) {
+        return jsonResponse(200, {
+          queryId: 'query-hostile-url', attempt: 0, status: 'FINISHED', terminal: true,
+          downloadable: true, updatedAt: '2026-08-20T01:00:00Z',
+        })
+      }
+      if (url.includes('/query-hostile-url/download?attempt=0')) {
+        return jsonResponse(200, { downloadUrl: hostileUrl, expiresAt: '2026-08-20T01:10:00Z' })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+
+    expect((await screen.findByRole('alert')).textContent).toContain('下载地址无效')
+    expect(fetchMock.mock.calls.some(([input]) => urlOf(input) === hostileUrl)).toBe(false)
+  })
+
   it('stops polling after the five-minute client deadline', async () => {
     await renderReady(async (input) => {
       const url = urlOf(input)
@@ -422,10 +658,14 @@ describe('SqlWorkbenchView', () => {
 
   it('times out even when a status request never returns', async () => {
     const hangingStatus = deferred<Response>()
-    await renderReady(async (input) => {
+    let statusSignal: AbortSignal | undefined
+    await renderReady(async (input, init) => {
       const url = urlOf(input)
       if (url === '/api/queries') return jsonResponse(202, { queryId: 'query-hanging' })
-      if (url.includes('/query-hanging/status?attempt=0')) return hangingStatus.promise
+      if (url.includes('/query-hanging/status?attempt=0')) {
+        statusSignal = init?.signal ?? undefined
+        return hangingStatus.promise
+      }
       throw new Error(`Unexpected request: ${url}`)
     })
     vi.useFakeTimers()
@@ -435,5 +675,6 @@ describe('SqlWorkbenchView', () => {
     await flushUi()
 
     expect(screen.getByRole('alert').textContent).toContain('任务状态轮询超时')
+    expect(statusSignal?.aborted).toBe(true)
   })
 })

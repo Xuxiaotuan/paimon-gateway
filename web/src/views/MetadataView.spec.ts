@@ -142,12 +142,16 @@ describe('MetadataView', () => {
 
   it('ignores a stale runtime response after another table is selected', async () => {
     const stale = deferred<Response>()
-    fetchMock.mockImplementation(async (input) => {
+    let staleSignal: AbortSignal | undefined
+    fetchMock.mockImplementation(async (input, init) => {
       const url = String(input)
       if (url === '/api/metadata/catalogs') return listResponse(['lake'])
       if (url === '/api/metadata/lake/schemas') return listResponse(['analytics'])
       if (url === '/api/metadata/lake/analytics/tables') return listResponse(['orders', 'customers'])
-      if (url.includes('/orders/runtime/snapshots')) return stale.promise
+      if (url.includes('/orders/runtime/snapshots')) {
+        staleSignal = init?.signal ?? undefined
+        return stale.promise
+      }
       if (url.includes('/customers/runtime/snapshots')) {
         return jsonResponse(200, {
           status: 'READY',
@@ -165,6 +169,7 @@ describe('MetadataView', () => {
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/orders/runtime/'))).toBe(true))
 
     await fireEvent.click(screen.getByRole('button', { name: '查看表 customers' }))
+    expect(staleSignal?.aborted).toBe(true)
     expect(await screen.findByRole('cell', { name: 'customers' })).not.toBeNull()
 
     stale.resolve(jsonResponse(200, {
@@ -176,5 +181,32 @@ describe('MetadataView', () => {
 
     expect(screen.queryByText('orders-stale')).toBeNull()
     expect(screen.getByRole('cell', { name: 'customers' })).not.toBeNull()
+  })
+
+  it('actively aborts a hanging runtime request at the five-minute deadline', async () => {
+    const hangingRuntime = deferred<Response>()
+    let runtimeSignal: AbortSignal | undefined
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input)
+      if (url === '/api/metadata/catalogs') return listResponse(['lake'])
+      if (url === '/api/metadata/lake/schemas') return listResponse(['analytics'])
+      if (url === '/api/metadata/lake/analytics/tables') return listResponse(['orders'])
+      if (url.includes('/orders/runtime/snapshots')) {
+        runtimeSignal = init?.signal ?? undefined
+        return hangingRuntime.promise
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+
+    renderView()
+    await fireEvent.click(await screen.findByRole('button', { name: '展开 Catalog lake' }))
+    await fireEvent.click(await screen.findByRole('button', { name: '展开 Schema analytics' }))
+    vi.useFakeTimers()
+    await fireEvent.click(await screen.findByRole('button', { name: '查看表 orders' }))
+    await vi.advanceTimersByTimeAsync(300_001)
+    await flushUi()
+
+    expect(screen.getByRole('alert').textContent).toContain('运行态元数据轮询超时')
+    expect(runtimeSignal?.aborted).toBe(true)
   })
 })

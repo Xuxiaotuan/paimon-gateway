@@ -73,6 +73,7 @@ export function trustedAbsoluteApiUrl(value: string): string {
   const apiOrigin = new URL(configuredBaseUrl || '/', window.location.origin).origin
   if (target.origin !== apiOrigin
     || !['http:', 'https:'].includes(target.protocol)
+    || (window.location.protocol === 'https:' && target.protocol !== 'https:')
     || target.username.length > 0
     || target.password.length > 0) {
     throw new Error('下载地址无效')
@@ -84,9 +85,13 @@ function abortError(): DOMException {
   return new DOMException('The operation was aborted', 'AbortError')
 }
 
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? abortError()
+}
+
 function delay(milliseconds: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) {
-    return Promise.reject(abortError())
+    return Promise.reject(abortReason(signal))
   }
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
@@ -95,63 +100,73 @@ function delay(milliseconds: number, signal: AbortSignal): Promise<void> {
     }, milliseconds)
     function onAbort() {
       window.clearTimeout(timer)
-      reject(abortError())
+      signal.removeEventListener('abort', onAbort)
+      reject(abortReason(signal))
     }
     signal.addEventListener('abort', onAbort, { once: true })
   })
 }
 
-function loadBeforeDeadline<T>(
-  load: () => Promise<T>,
-  deadline: number,
+function loadWithAbort<T>(
+  load: (signal: AbortSignal) => Promise<T>,
   signal: AbortSignal,
-  timeoutMessage: string,
 ): Promise<T> {
-  if (signal.aborted) return Promise.reject(abortError())
-  const remaining = deadline - Date.now()
-  if (remaining <= 0) return Promise.reject(new Error(timeoutMessage))
+  if (signal.aborted) return Promise.reject(abortReason(signal))
   return new Promise((resolve, reject) => {
     let settled = false
-    const timer = window.setTimeout(() => finish(() => reject(new Error(timeoutMessage))), remaining)
     function onAbort() {
-      finish(() => reject(abortError()))
+      finish(() => reject(abortReason(signal)))
     }
     function finish(callback: () => void) {
       if (settled) return
       settled = true
-      window.clearTimeout(timer)
       signal.removeEventListener('abort', onAbort)
       callback()
     }
     signal.addEventListener('abort', onAbort, { once: true })
-    load().then(
-      (value) => finish(() => resolve(value)),
-      (error: unknown) => finish(() => reject(error)),
-    )
+    try {
+      load(signal).then(
+        (value) => finish(() => resolve(value)),
+        (error: unknown) => finish(() => reject(error)),
+      )
+    } catch (error) {
+      finish(() => reject(error))
+    }
   })
 }
 
-export async function pollUntil<T>(
-  load: () => Promise<T>,
+export async function pollWithBackoff<T>(
+  load: (signal: AbortSignal) => Promise<T>,
   done: (value: T) => boolean,
-  signal: AbortSignal,
+  externalSignal: AbortSignal,
   timeoutMessage: string,
   onValue?: (value: T) => void,
 ): Promise<T> {
-  const deadline = Date.now() + 5 * 60 * 1_000
+  const controller = new AbortController()
+  const timeoutError = new Error(timeoutMessage)
+  let timedOut = false
+  const onExternalAbort = () => controller.abort(abortReason(externalSignal))
+  externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  if (externalSignal.aborted) onExternalAbort()
+  const timeout = window.setTimeout(() => {
+    timedOut = true
+    controller.abort(timeoutError)
+  }, 5 * 60 * 1_000)
   let interval = 1_000
-  let first = true
-  while (true) {
-    if (signal.aborted) throw abortError()
-    if (!first && Date.now() >= deadline) throw new Error(timeoutMessage)
-    first = false
-    const value = await loadBeforeDeadline(load, deadline, signal, timeoutMessage)
-    if (signal.aborted) throw abortError()
-    onValue?.(value)
-    if (done(value)) return value
-    const remaining = deadline - Date.now()
-    if (remaining <= 0) throw new Error(timeoutMessage)
-    await delay(Math.min(interval, remaining), signal)
-    interval = Math.min(interval * 2, 3_000)
+  try {
+    while (true) {
+      const value = await loadWithAbort(load, controller.signal)
+      if (controller.signal.aborted) throw abortReason(controller.signal)
+      onValue?.(value)
+      if (done(value)) return value
+      await delay(interval, controller.signal)
+      interval = Math.min(interval * 2, 3_000)
+    }
+  } catch (error) {
+    if (timedOut) throw timeoutError
+    throw error
+  } finally {
+    window.clearTimeout(timeout)
+    externalSignal.removeEventListener('abort', onExternalAbort)
   }
 }

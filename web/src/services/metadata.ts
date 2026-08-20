@@ -1,4 +1,4 @@
-import { pollUntil, responseJson } from './http'
+import { pollWithBackoff, responseJson } from './http'
 
 export const RUNTIME_KINDS = ['snapshots', 'schemas', 'options', 'partitions', 'files'] as const
 export type RuntimeKind = typeof RUNTIME_KINDS[number]
@@ -135,8 +135,8 @@ export function createMetadataClient(fetcher: AuthenticatedFetch) {
     kind: RuntimeKind,
     signal: AbortSignal,
   ): Promise<RuntimeReady> {
-    return pollUntil(
-      () => runtime(catalog, schema, table, kind, signal),
+    return pollWithBackoff(
+      (pollSignal) => runtime(catalog, schema, table, kind, pollSignal),
       (result) => result.status === 'READY',
       signal,
       '运行态元数据轮询超时',

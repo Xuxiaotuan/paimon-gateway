@@ -17,6 +17,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -27,6 +28,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -50,9 +53,17 @@ class JdbcQueryJobStoreTest {
     }
 
     @Test
+    void v6AddsDurableCancellationAndRetrySchedulingState() {
+        JdbcTemplate jdbc = migratedJdbc("v6-schema");
+
+        assertThat(columnNames(jdbc, "QUERY_DISPATCH_OUTBOX"))
+                .contains("DISPATCH_ATTEMPT_COUNT", "NEXT_ATTEMPT_AT");
+    }
+
+    @Test
     void failedDispatchIsRecoveredAfterRestartFromDurablePendingClaim() {
         TestDatabase database = migratedDatabase("restart-recovery");
-        Clock clock = fixedClock();
+        MutableClock clock = new MutableClock(Instant.parse("2026-08-20T03:00:00Z"));
         FailOnceGateway firstGateway = new FailOnceGateway();
         QuerySubmission request = submission("restart-key", "SELECT id FROM orders", "SELECT 'browser-secret'");
         QuerySubmissionService first = service(database, firstGateway, clock);
@@ -74,6 +85,7 @@ class JdbcQueryJobStoreTest {
         RecordingGateway restartedGateway = new RecordingGateway();
         QuerySubmissionService restarted = service(database, restartedGateway, clock);
 
+        clock.advance(Duration.ofSeconds(5));
         new QueryDispatchRecovery(restarted, 10).recoverAtStartup();
         assertThat(restartedGateway.jobs).hasSize(1);
         assertThat(database.jdbc().queryForObject(
@@ -150,7 +162,7 @@ class JdbcQueryJobStoreTest {
     @Test
     void recoveryPassIsBounded() {
         TestDatabase database = migratedDatabase("bounded-recovery");
-        Clock clock = fixedClock();
+        MutableClock clock = new MutableClock(Instant.parse("2026-08-20T03:00:00Z"));
         for (int index = 0; index < 3; index++) {
             QuerySubmissionService failing = service(database, new FailOnceGateway(), clock);
             int current = index;
@@ -161,6 +173,7 @@ class JdbcQueryJobStoreTest {
         RecordingGateway recoveryGateway = new RecordingGateway();
         QuerySubmissionService recovery = service(database, recoveryGateway, clock);
 
+        clock.advance(Duration.ofSeconds(5));
         assertThat(recovery.recoverPendingDispatches(2)).isEqualTo(2);
         assertThat(recoveryGateway.jobs).hasSize(2);
         assertThat(database.jdbc().queryForObject("""
@@ -187,6 +200,131 @@ class JdbcQueryJobStoreTest {
         assertThat(restartedGateway.jobs).singleElement().isEqualTo(job);
         assertThat(database.jdbc().queryForObject(
                 "SELECT dispatch_state FROM query_dispatch_outbox", String.class)).isEqualTo("DISPATCHED");
+    }
+
+    @Test
+    void cancellationDuringExternalCreateSuppressesDispatchAndCompensatesLateCreate() throws Exception {
+        TestDatabase database = migratedDatabase("cancel-create-race");
+        Clock clock = fixedClock();
+        CancellationRaceGateway gateway = new CancellationRaceGateway();
+        QuerySubmissionService submissions = service(database, gateway, clock);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<QueryJob> future = executor.submit(() -> submissions.submit(
+                    submission("cancel-race", "SELECT id FROM orders", "SELECT 15")));
+            assertThat(gateway.claimedBeforeCreate.await(5, TimeUnit.SECONDS)).isTrue();
+            UUID queryId = queryId(database.jdbc(), "cancel-race");
+
+            lifecycle(database, submissions, gateway, clock).cancel(
+                    queryId, 0, new TrustedRequestContext("tenant-a", "requester-a"));
+            gateway.allowCreate.countDown();
+
+            QueryJob submitted = future.get(5, TimeUnit.SECONDS);
+            assertThat(submitted.queryId()).isEqualTo(queryId);
+            assertThat(gateway.active.get()).isFalse();
+            assertThat(gateway.cancellations.get()).isEqualTo(2);
+            assertThat(dispatchState(database.jdbc(), queryId)).isEqualTo("CANCELLED");
+
+            RecordingGateway restartedGateway = new RecordingGateway();
+            assertThat(service(database, restartedGateway, clock).recoverPendingDispatches(10)).isZero();
+            assertThat(restartedGateway.jobs).isEmpty();
+        } finally {
+            gateway.allowCreate.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void cancellationIdempotentlySuppressesPendingAndDispatchedRowsAcrossRestart() {
+        TestDatabase database = migratedDatabase("cancel-pending-dispatched");
+        Clock clock = fixedClock();
+        FailOnceGateway failingGateway = new FailOnceGateway();
+        QuerySubmissionService pendingSubmissions = service(database, failingGateway, clock);
+        assertThatThrownBy(() -> pendingSubmissions.submit(
+                submission("cancel-pending", "SELECT id FROM orders", "SELECT 16")))
+                .isInstanceOf(IllegalStateException.class);
+        UUID pendingId = queryId(database.jdbc(), "cancel-pending");
+
+        QueryLifecycleService pendingLifecycle = lifecycle(database, pendingSubmissions, failingGateway, clock);
+        pendingLifecycle.cancel(pendingId, 0, new TrustedRequestContext("tenant-a", "requester-a"));
+        pendingLifecycle.cancel(pendingId, 0, new TrustedRequestContext("tenant-a", "requester-a"));
+        assertThat(dispatchState(database.jdbc(), pendingId)).isEqualTo("CANCELLED");
+
+        RecordingGateway restartedGateway = new RecordingGateway();
+        assertThat(service(database, restartedGateway, clock).recoverPendingDispatches(1)).isZero();
+        assertThat(restartedGateway.jobs).isEmpty();
+
+        RecordingGateway dispatchedGateway = new RecordingGateway();
+        QuerySubmissionService dispatchedSubmissions = service(database, dispatchedGateway, clock);
+        QueryJob dispatched = dispatchedSubmissions.submit(
+                submission("cancel-dispatched", "SELECT amount FROM orders", "SELECT 17"));
+        QueryLifecycleService dispatchedLifecycle = lifecycle(
+                database, dispatchedSubmissions, dispatchedGateway, clock);
+        dispatchedLifecycle.cancel(
+                dispatched.queryId(), 0, new TrustedRequestContext("tenant-a", "requester-a"));
+        dispatchedLifecycle.cancel(
+                dispatched.queryId(), 0, new TrustedRequestContext("tenant-a", "requester-a"));
+
+        assertThat(dispatchState(database.jdbc(), dispatched.queryId())).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    void failedOldestDispatchBacksOffSoNewerEligibleWorkIsNotStarved() {
+        TestDatabase database = migratedDatabase("fair-recovery");
+        MutableClock clock = new MutableClock(Instant.parse("2026-08-20T03:00:00Z"));
+        QuerySubmissionService oldestSubmission = service(database, new FailOnceGateway(), clock);
+        assertThatThrownBy(() -> oldestSubmission.submit(
+                submission("oldest", "SELECT id FROM orders", "SELECT 18")))
+                .isInstanceOf(IllegalStateException.class);
+        UUID oldestId = queryId(database.jdbc(), "oldest");
+        clock.advance(Duration.ofSeconds(1));
+        QuerySubmissionService newerSubmission = service(database, new FailOnceGateway(), clock);
+        assertThatThrownBy(() -> newerSubmission.submit(
+                submission("newer", "SELECT amount FROM orders", "SELECT 19")))
+                .isInstanceOf(IllegalStateException.class);
+        UUID newerId = queryId(database.jdbc(), "newer");
+
+        OldestFailsOnceGateway recoveryGateway = new OldestFailsOnceGateway(oldestId);
+        QuerySubmissionService recovery = service(database, recoveryGateway, clock);
+        clock.advance(Duration.ofSeconds(4));
+        assertThat(recovery.recoverPendingDispatches(1)).isZero();
+        assertThat(recoveryGateway.attemptedIds).containsExactly(oldestId);
+
+        clock.advance(Duration.ofSeconds(1));
+        assertThat(recovery.recoverPendingDispatches(1)).isOne();
+        assertThat(recoveryGateway.attemptedIds).containsExactly(oldestId, newerId);
+
+        clock.advance(Duration.ofSeconds(3));
+        assertThat(recovery.recoverPendingDispatches(1)).isZero();
+        assertThat(recoveryGateway.attemptedIds).containsExactly(oldestId, newerId);
+
+        clock.advance(Duration.ofSeconds(1));
+        assertThat(recovery.recoverPendingDispatches(1)).isOne();
+        assertThat(recoveryGateway.attemptedIds).containsExactly(oldestId, newerId, oldestId);
+        assertThat(database.jdbc().queryForObject(
+                "SELECT dispatch_attempt_count FROM query_dispatch_outbox WHERE query_id = ?",
+                Integer.class, oldestId)).isEqualTo(3);
+    }
+
+    @Test
+    void recoveryNeverClaimsTerminalJobs() {
+        TestDatabase database = migratedDatabase("terminal-recovery");
+        MutableClock clock = new MutableClock(Instant.parse("2026-08-20T03:00:00Z"));
+        QuerySubmissionService initial = service(database, new FailOnceGateway(), clock);
+        assertThatThrownBy(() -> initial.submit(
+                submission("terminal", "SELECT id FROM orders", "SELECT 20")))
+                .isInstanceOf(IllegalStateException.class);
+        UUID queryId = queryId(database.jdbc(), "terminal");
+        database.jdbc().update(
+                "UPDATE query_job SET status = 'FAILED' WHERE query_id = ? AND attempt = 0",
+                queryId);
+        clock.advance(Duration.ofSeconds(5));
+        RecordingGateway recoveryGateway = new RecordingGateway();
+
+        assertThat(service(database, recoveryGateway, clock).recoverPendingDispatches(1)).isZero();
+        assertThat(recoveryGateway.jobs).isEmpty();
+        assertThat(dispatchState(database.jdbc(), queryId)).isEqualTo("PENDING");
     }
 
     @Test
@@ -294,6 +432,40 @@ class JdbcQueryJobStoreTest {
                 audit);
     }
 
+    private QueryLifecycleService lifecycle(
+            TestDatabase database,
+            QuerySubmissionService submissions,
+            FlinkJobGateway gateway,
+            Clock clock) {
+        ResultPathFactory paths = new ResultPathFactory(resultRoot.toUri());
+        ResultAccessService access = new ResultAccessService(
+                paths,
+                new JdbcQueryResultRepository(database.jdbc()),
+                clock,
+                Duration.ofMinutes(5),
+                "result-signing-secret",
+                URI.create("http://gateway.test/api/query-results/download"));
+        return new QueryLifecycleService(
+                submissions,
+                new QueryCleanupService(paths, access, gateway),
+                access,
+                new QueryAuditService(database.jdbc(), clock));
+    }
+
+    private static UUID queryId(JdbcTemplate jdbc, String idempotencyKey) {
+        return jdbc.queryForObject(
+                "SELECT query_id FROM query_submission_claim WHERE idempotency_key = ?",
+                UUID.class,
+                idempotencyKey);
+    }
+
+    private static String dispatchState(JdbcTemplate jdbc, UUID queryId) {
+        return jdbc.queryForObject(
+                "SELECT dispatch_state FROM query_dispatch_outbox WHERE query_id = ?",
+                String.class,
+                queryId);
+    }
+
     private static QuerySubmission submission(
             String idempotencyKey, String approvedSql, String originalSql) {
         return new QuerySubmission(
@@ -362,6 +534,81 @@ class JdbcQueryJobStoreTest {
                 throw new IllegalStateException("Dispatch interrupted", interrupted);
             }
             super.submit(job, resultPath, jobToken);
+        }
+    }
+
+    private static final class CancellationRaceGateway extends RecordingGateway {
+        private final CountDownLatch claimedBeforeCreate = new CountDownLatch(1);
+        private final CountDownLatch allowCreate = new CountDownLatch(1);
+        private final AtomicBoolean active = new AtomicBoolean();
+        private final AtomicInteger cancellations = new AtomicInteger();
+
+        @Override
+        public void submit(QueryJob job, String resultPath, String jobToken) {
+            claimedBeforeCreate.countDown();
+            try {
+                if (!allowCreate.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Timed out waiting to create external resource");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Dispatch interrupted", interrupted);
+            }
+            active.set(true);
+            super.submit(job, resultPath, jobToken);
+        }
+
+        @Override
+        public void cancel(QueryJob job) {
+            cancellations.incrementAndGet();
+            active.set(false);
+        }
+    }
+
+    private static final class OldestFailsOnceGateway extends RecordingGateway {
+        private final UUID oldestId;
+        private final List<UUID> attemptedIds = new ArrayList<>();
+        private boolean failedOldest;
+
+        private OldestFailsOnceGateway(UUID oldestId) {
+            this.oldestId = oldestId;
+        }
+
+        @Override
+        public void submit(QueryJob job, String resultPath, String jobToken) {
+            attemptedIds.add(job.queryId());
+            if (job.queryId().equals(oldestId) && !failedOldest) {
+                failedOldest = true;
+                throw new IllegalStateException("oldest dispatch remains unavailable");
+            }
+            super.submit(job, resultPath, jobToken);
+        }
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant now;
+
+        private MutableClock(Instant now) {
+            this.now = now;
+        }
+
+        private void advance(Duration duration) {
+            now = now.plus(duration);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return now;
         }
     }
 

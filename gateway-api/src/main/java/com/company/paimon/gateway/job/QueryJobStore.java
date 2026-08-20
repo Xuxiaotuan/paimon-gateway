@@ -21,9 +21,16 @@ public interface QueryJobStore extends QueryJobTransitionStore {
 
     boolean claimDispatch(QueryJob job, Instant now, Instant leaseUntil);
 
-    void markDispatched(QueryJob job, Instant dispatchedAt);
+    DispatchMarkResult markDispatched(QueryJob job, Instant dispatchedAt);
 
-    void releaseDispatch(QueryJob job, Instant updatedAt);
+    void releaseDispatch(QueryJob job, Instant updatedAt, Instant nextAttemptAt);
+
+    void cancelDispatch(QueryJob job, Instant cancelledAt);
+
+    enum DispatchMarkResult {
+        DISPATCHED,
+        CANCELLED
+    }
 
     record SubmissionClaim(QueryJob job, boolean created) {
         public SubmissionClaim {

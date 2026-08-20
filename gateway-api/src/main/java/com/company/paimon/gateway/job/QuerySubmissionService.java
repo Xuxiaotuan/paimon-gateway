@@ -4,6 +4,8 @@ import com.company.paimon.gateway.audit.QueryAuditService;
 import com.company.paimon.gateway.result.ResultPathFactory;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.result.ResultAccessService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -16,7 +18,9 @@ import static com.company.paimon.gateway.job.QueryStatus.ANALYZING;
 
 public final class QuerySubmissionService {
 
+    private static final Logger LOG = LoggerFactory.getLogger(QuerySubmissionService.class);
     private static final Duration DISPATCH_LEASE = Duration.ofSeconds(30);
+    private static final Duration DISPATCH_RETRY_DELAY = Duration.ofSeconds(5);
 
     private final QueryJobStore store;
     private final QueryJobTransitionService transitions;
@@ -129,8 +133,9 @@ public final class QuerySubmissionService {
                 if (dispatch(job)) {
                     dispatched++;
                 }
-            } catch (RuntimeException ignored) {
-                // The durable PENDING row remains available for the next bounded recovery pass.
+            } catch (RuntimeException failure) {
+                LOG.warn("Query dispatch recovery failed for query {}/{}; retry was scheduled ({})",
+                        job.queryId(), job.attempt(), failure.getClass().getSimpleName());
             }
         }
         return dispatched;
@@ -167,6 +172,10 @@ public final class QuerySubmissionService {
         return job;
     }
 
+    public void cancelDispatch(QueryJob job) {
+        store.cancelDispatch(Objects.requireNonNull(job, "job"), clock.instant());
+    }
+
     public RuntimeDescriptor runtimeDescriptor(UUID queryId, int attempt, String jobToken) {
         QueryJob job = store.find(Objects.requireNonNull(queryId, "queryId"), attempt);
         if (!jobTokens.verifies(job, Objects.requireNonNull(jobToken, "jobToken"))) {
@@ -198,10 +207,15 @@ public final class QuerySubmissionService {
                     job,
                     resultPaths.resultPath(job.tenantId(), job.queryId(), job.attempt()),
                     jobTokens.issue(job));
-            store.markDispatched(job, clock.instant());
+            QueryJobStore.DispatchMarkResult marked = store.markDispatched(job, clock.instant());
+            if (marked == QueryJobStore.DispatchMarkResult.CANCELLED) {
+                flinkJobGateway.cancel(job);
+                return false;
+            }
             return true;
         } catch (RuntimeException failure) {
-            store.releaseDispatch(job, clock.instant());
+            Instant failedAt = clock.instant();
+            store.releaseDispatch(job, failedAt, failedAt.plus(DISPATCH_RETRY_DELAY));
             throw failure;
         }
     }

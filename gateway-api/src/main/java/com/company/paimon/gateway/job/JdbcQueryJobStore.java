@@ -72,11 +72,16 @@ public final class JdbcQueryJobStore implements QueryJobStore {
                                j.created_at, j.updated_at, j.export_format
                         FROM query_dispatch_outbox d
                         JOIN query_job j ON j.query_id = d.query_id AND j.attempt = d.attempt
-                        WHERE d.dispatch_state = 'PENDING'
-                           OR (d.dispatch_state = 'DISPATCHING' AND d.lease_until <= ?)
-                        ORDER BY d.created_at, d.query_id, d.attempt
+                        WHERE j.status IN ('SUBMITTED', 'RUNNING')
+                          AND ((d.dispatch_state = 'PENDING' AND d.next_attempt_at <= ?)
+                           OR (d.dispatch_state = 'DISPATCHING' AND d.lease_until <= ?))
+                        ORDER BY CASE
+                                     WHEN d.dispatch_state = 'PENDING' THEN d.next_attempt_at
+                                     ELSE d.lease_until
+                                 END,
+                                 d.updated_at, d.created_at, d.query_id, d.attempt
                         LIMIT ?
-                        """, this::job, timestamp(now), limit);
+                        """, this::job, timestamp(now), timestamp(now), limit);
     }
 
     @Override
@@ -86,16 +91,23 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         Objects.requireNonNull(leaseUntil, "leaseUntil");
         return jdbc.update("""
                         UPDATE query_dispatch_outbox
-                        SET dispatch_state = 'DISPATCHING', lease_until = ?, updated_at = ?
+                        SET dispatch_state = 'DISPATCHING', lease_until = ?, updated_at = ?,
+                            dispatch_attempt_count = dispatch_attempt_count + 1
                         WHERE query_id = ? AND attempt = ?
-                          AND (dispatch_state = 'PENDING'
+                          AND ((dispatch_state = 'PENDING' AND next_attempt_at <= ?)
                                OR (dispatch_state = 'DISPATCHING' AND lease_until <= ?))
+                          AND EXISTS (
+                              SELECT 1 FROM query_job j
+                              WHERE j.query_id = query_dispatch_outbox.query_id
+                                AND j.attempt = query_dispatch_outbox.attempt
+                                AND j.status IN ('SUBMITTED', 'RUNNING'))
                         """,
-                timestamp(leaseUntil), timestamp(now), job.queryId(), job.attempt(), timestamp(now)) == 1;
+                timestamp(leaseUntil), timestamp(now), job.queryId(), job.attempt(),
+                timestamp(now), timestamp(now)) == 1;
     }
 
     @Override
-    public void markDispatched(QueryJob job, Instant dispatchedAt) {
+    public DispatchMarkResult markDispatched(QueryJob job, Instant dispatchedAt) {
         Objects.requireNonNull(job, "job");
         Objects.requireNonNull(dispatchedAt, "dispatchedAt");
         int updated = jdbc.update("""
@@ -103,23 +115,44 @@ public final class JdbcQueryJobStore implements QueryJobStore {
                         SET dispatch_state = 'DISPATCHED', lease_until = NULL,
                             dispatched_at = ?, updated_at = ?
                         WHERE query_id = ? AND attempt = ? AND dispatch_state = 'DISPATCHING'
-                        """,
+                """,
                 timestamp(dispatchedAt), timestamp(dispatchedAt), job.queryId(), job.attempt());
-        if (updated != 1) {
-            throw new IllegalStateException("Query dispatch claim is no longer held");
+        if (updated == 1) {
+            return DispatchMarkResult.DISPATCHED;
         }
+        String state = dispatchState(job);
+        if ("CANCELLED".equals(state)) {
+            return DispatchMarkResult.CANCELLED;
+        }
+        throw new IllegalStateException("Query dispatch claim is no longer held");
     }
 
     @Override
-    public void releaseDispatch(QueryJob job, Instant updatedAt) {
+    public void releaseDispatch(QueryJob job, Instant updatedAt, Instant nextAttemptAt) {
         Objects.requireNonNull(job, "job");
         Objects.requireNonNull(updatedAt, "updatedAt");
+        Objects.requireNonNull(nextAttemptAt, "nextAttemptAt");
         jdbc.update("""
                         UPDATE query_dispatch_outbox
-                        SET dispatch_state = 'PENDING', lease_until = NULL, updated_at = ?
+                        SET dispatch_state = 'PENDING', lease_until = NULL, updated_at = ?, next_attempt_at = ?
                         WHERE query_id = ? AND attempt = ? AND dispatch_state = 'DISPATCHING'
                         """,
-                timestamp(updatedAt), job.queryId(), job.attempt());
+                timestamp(updatedAt), timestamp(nextAttemptAt), job.queryId(), job.attempt());
+    }
+
+    @Override
+    public void cancelDispatch(QueryJob job, Instant cancelledAt) {
+        Objects.requireNonNull(job, "job");
+        Objects.requireNonNull(cancelledAt, "cancelledAt");
+        int updated = jdbc.update("""
+                        UPDATE query_dispatch_outbox
+                        SET dispatch_state = 'CANCELLED', lease_until = NULL, updated_at = ?
+                        WHERE query_id = ? AND attempt = ? AND dispatch_state <> 'CANCELLED'
+                        """,
+                timestamp(cancelledAt), job.queryId(), job.attempt());
+        if (updated == 0 && !"CANCELLED".equals(dispatchState(job))) {
+            throw new IllegalStateException("Query dispatch outbox row was not found");
+        }
     }
 
     @Override
@@ -172,11 +205,12 @@ public final class JdbcQueryJobStore implements QueryJobStore {
                 timestamp(submitted.createdAt()));
         jdbc.update("""
                         INSERT INTO query_dispatch_outbox (
-                            query_id, attempt, dispatch_state, lease_until, created_at, updated_at, dispatched_at)
-                        VALUES (?, ?, 'PENDING', NULL, ?, ?, NULL)
+                            query_id, attempt, dispatch_state, lease_until, created_at, updated_at, dispatched_at,
+                            dispatch_attempt_count, next_attempt_at)
+                        VALUES (?, ?, 'PENDING', NULL, ?, ?, NULL, 0, ?)
                         """,
                 submitted.queryId(), submitted.attempt(), timestamp(submitted.createdAt()),
-                timestamp(submitted.updatedAt()));
+                timestamp(submitted.updatedAt()), timestamp(submitted.createdAt()));
         audit.record(submitted, originalSql);
         return new SubmissionClaim(submitted, true);
     }
@@ -273,7 +307,17 @@ public final class JdbcQueryJobStore implements QueryJobStore {
                                catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format
                         FROM query_job
                         WHERE query_id = ? AND attempt = ?
-                        """, this::job, queryId, attempt);
+                """, this::job, queryId, attempt);
+    }
+
+    private String dispatchState(QueryJob job) {
+        return jdbc.query("""
+                        SELECT dispatch_state
+                        FROM query_dispatch_outbox
+                        WHERE query_id = ? AND attempt = ?
+                        """,
+                (resultSet, rowNumber) -> resultSet.getString("dispatch_state"),
+                job.queryId(), job.attempt()).stream().findFirst().orElse(null);
     }
 
     private QueryJob job(ResultSet resultSet, int rowNumber) throws SQLException {

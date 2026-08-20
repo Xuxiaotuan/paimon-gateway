@@ -14,7 +14,7 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     private final Map<QueryJobIdentity, QueryJob> jobs = new HashMap<>();
     private final Map<QueryJobEventIdentity, QueryJobTransitionResult> events = new HashMap<>();
     private final Map<QueryJobIdempotencyIdentity, ClaimedSubmission> idempotencyClaims = new HashMap<>();
-    private final Map<QueryJobIdentity, Boolean> dispatchedJobs = new HashMap<>();
+    private final Map<QueryJobIdentity, DispatchState> dispatches = new HashMap<>();
 
     public synchronized void save(QueryJob job) {
         jobs.put(QueryJobIdentity.from(job), job);
@@ -46,7 +46,7 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
         QueryJobIdentity jobIdentity = QueryJobIdentity.from(candidate);
         save(submitted);
         idempotencyClaims.put(claimIdentity, new ClaimedSubmission(jobIdentity, submissionIdentity));
-        dispatchedJobs.put(jobIdentity, false);
+        dispatches.put(jobIdentity, DispatchState.PENDING);
         audit.record(submitted, originalSql);
         return new SubmissionClaim(submitted, true);
     }
@@ -56,8 +56,8 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
         if (limit <= 0) {
             throw new IllegalArgumentException("limit must be positive");
         }
-        return dispatchedJobs.entrySet().stream()
-                .filter(entry -> !entry.getValue())
+        return dispatches.entrySet().stream()
+                .filter(entry -> entry.getValue() == DispatchState.PENDING)
                 .limit(limit)
                 .map(entry -> jobs.get(entry.getKey()))
                 .toList();
@@ -66,28 +66,42 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     @Override
     public synchronized boolean claimDispatch(QueryJob job, Instant now, Instant leaseUntil) {
         QueryJobIdentity identity = QueryJobIdentity.from(job);
-        if (!dispatchedJobs.containsKey(identity) || Boolean.TRUE.equals(dispatchedJobs.get(identity))) {
+        if (dispatches.get(identity) != DispatchState.PENDING) {
             return false;
         }
-        dispatchedJobs.put(identity, true);
+        dispatches.put(identity, DispatchState.DISPATCHING);
         return true;
     }
 
     @Override
-    public synchronized void markDispatched(QueryJob job, Instant dispatchedAt) {
+    public synchronized DispatchMarkResult markDispatched(QueryJob job, Instant dispatchedAt) {
         QueryJobIdentity identity = QueryJobIdentity.from(job);
-        if (!dispatchedJobs.containsKey(identity)) {
-            throw new IllegalStateException("Query submission has not been claimed");
+        DispatchState state = dispatches.get(identity);
+        if (state == DispatchState.CANCELLED) {
+            return DispatchMarkResult.CANCELLED;
         }
-        dispatchedJobs.put(identity, true);
+        if (state != DispatchState.DISPATCHING) {
+            throw new IllegalStateException("Query dispatch claim is no longer held");
+        }
+        dispatches.put(identity, DispatchState.DISPATCHED);
+        return DispatchMarkResult.DISPATCHED;
     }
 
     @Override
-    public synchronized void releaseDispatch(QueryJob job, Instant updatedAt) {
+    public synchronized void releaseDispatch(QueryJob job, Instant updatedAt, Instant nextAttemptAt) {
         QueryJobIdentity identity = QueryJobIdentity.from(job);
-        if (dispatchedJobs.containsKey(identity)) {
-            dispatchedJobs.put(identity, false);
+        if (dispatches.get(identity) == DispatchState.DISPATCHING) {
+            dispatches.put(identity, DispatchState.PENDING);
         }
+    }
+
+    @Override
+    public synchronized void cancelDispatch(QueryJob job, Instant cancelledAt) {
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        if (!dispatches.containsKey(identity)) {
+            throw new IllegalStateException("Query dispatch outbox row was not found");
+        }
+        dispatches.put(identity, DispatchState.CANCELLED);
     }
 
     public synchronized QueryJob find(UUID queryId, int attempt) {
@@ -149,6 +163,13 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     }
 
     private record ClaimedSubmission(QueryJobIdentity jobIdentity, SubmissionIdentity submissionIdentity) {
+    }
+
+    private enum DispatchState {
+        PENDING,
+        DISPATCHING,
+        DISPATCHED,
+        CANCELLED
     }
 
     private record SubmissionIdentity(

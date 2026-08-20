@@ -58,6 +58,12 @@ public final class QueryLifecycleService {
     public void cancel(UUID queryId, int attempt, TrustedRequestContext context) {
         QueryJob job = submissions.findAuthorized(queryId, attempt, context);
         try {
+            submissions.cancelDispatch(job);
+        } catch (RuntimeException failure) {
+            audit.cancelled(job, QueryAuditService.CancellationOutcome.FAILED);
+            throw failure;
+        }
+        try {
             cleanup.cancel(job);
             audit.cancelled(job, QueryAuditService.CancellationOutcome.SUCCESS);
         } catch (QueryCleanupService.CancellationException failure) {

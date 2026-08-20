@@ -22,6 +22,8 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
@@ -31,6 +33,7 @@ import java.util.Date;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -110,6 +113,22 @@ class AuthControllerMvcTest {
         mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + forgedAccessToken()))
                 .andExpect(status().isUnauthorized())
                 .andExpect(header().string(HttpHeaders.WWW_AUTHENTICATE, "Bearer"));
+    }
+
+    @Test
+    void downstreamIllegalArgumentExceptionIsNotRewrittenAsUnauthorized() throws Exception {
+        // Catches moving filterChain.doFilter back inside the token-validation catch block.
+        JwtAuthenticationFilter filter = new JwtAuthenticationFilter(applicationContext.getBean(JwtTokenService.class));
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/test/downstream-failure");
+        request.addHeader(HttpHeaders.AUTHORIZATION, "Bearer " + login("test-user", "test-password"));
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        assertThatThrownBy(() -> filter.doFilter(
+                request, response, (downstreamRequest, downstreamResponse) -> {
+                    throw new IllegalArgumentException("downstream failure");
+                }))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("downstream failure");
     }
 
     @Test

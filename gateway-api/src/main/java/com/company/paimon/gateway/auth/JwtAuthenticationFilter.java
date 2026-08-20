@@ -44,15 +44,20 @@ final class JwtAuthenticationFilter extends OncePerRequestFilter {
             return;
         }
 
+        SecurityContext securityContext;
         try {
             TrustedRequestContext trustedContext = tokens.verifiedContext(authorization.substring("Bearer ".length()));
-            SecurityContext securityContext = SecurityContextHolder.createEmptyContext();
+            securityContext = SecurityContextHolder.createEmptyContext();
             securityContext.setAuthentication(new UsernamePasswordAuthenticationToken(
                     trustedContext, null, AuthorityUtils.createAuthorityList("ROLE_GATEWAY_USER")));
-            SecurityContextHolder.setContext(securityContext);
-            filterChain.doFilter(request, response);
         } catch (JwtException | IllegalArgumentException exception) {
             unauthorized(response);
+            return;
+        }
+
+        SecurityContextHolder.setContext(securityContext);
+        try {
+            filterChain.doFilter(request, response);
         } finally {
             SecurityContextHolder.clearContext();
         }

@@ -3,6 +3,7 @@ package com.company.paimon.gateway.e2e;
 import com.company.paimon.gateway.GatewayApplication;
 import com.company.paimon.gateway.job.TrustedRequestContext;
 import com.company.paimon.gateway.job.TrustedRequestContextResolver;
+import com.company.paimon.gateway.policy.TablePolicyService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.tomakehurst.wiremock.WireMockServer;
@@ -25,6 +26,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
@@ -65,6 +67,12 @@ class QueryLifecycleIT {
     @Autowired
     private TestRestTemplate rest;
 
+    @Autowired
+    private JdbcTemplate jdbc;
+
+    @Autowired
+    private TablePolicyService policies;
+
     @DynamicPropertySource
     static void externalProperties(DynamicPropertyRegistry properties) throws Exception {
         if (!KUBERNETES.isRunning()) {
@@ -83,6 +91,11 @@ class QueryLifecycleIT {
 
     @BeforeEach
     void stubKubernetesApi() {
+        jdbc.update("DELETE FROM query_audit_event");
+        jdbc.update("DELETE FROM table_policy_version");
+        policies.put(new TrustedRequestContext("tenant-a", "owner-a"),
+                "sales", "reporting", "orders", 0,
+                new TablePolicyService.PolicyDefinition(true, true, false, List.of()));
         KUBERNETES.resetAll();
         KUBERNETES.stubFor(com.github.tomakehurst.wiremock.client.WireMock.post(
                         urlPathEqualTo("/apis/flink.apache.org/v1beta1/namespaces/paimon-gateway/flinkdeployments"))

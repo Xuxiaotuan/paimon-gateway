@@ -1,9 +1,14 @@
 package com.company.paimon.gateway.job;
 
+import com.company.paimon.gateway.audit.QueryAuditService;
 import com.company.paimon.gateway.auth.SecurityConfig;
-import com.company.paimon.gateway.result.ResultPathFactory;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
+import com.company.paimon.gateway.policy.TablePolicyService;
+import com.company.paimon.gateway.result.ResultPathFactory;
+import com.company.paimon.gateway.sql.SqlAnalyzer;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jayway.jsonpath.JsonPath;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -13,9 +18,12 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import javax.sql.DataSource;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Instant;
@@ -44,10 +52,21 @@ class QueryControllerMvcTest {
     @Autowired
     private RecordingFlinkJobGateway flink;
 
+    @Autowired
+    private JdbcTemplate jdbc;
+
+    @Autowired
+    private TablePolicyService policies;
+
     @BeforeEach
     void setTrustedContext() {
-        contexts.set(new TrustedRequestContext("trusted-tenant", "trusted-requester"));
+        TrustedRequestContext context = new TrustedRequestContext("trusted-tenant", "trusted-requester");
+        contexts.set(context);
         flink.clear();
+        jdbc.update("DELETE FROM query_audit_event");
+        jdbc.update("DELETE FROM table_policy_version");
+        policies.put(context, "sales", "reporting", "orders", 0,
+                new TablePolicyService.PolicyDefinition(true, true, false, List.of()));
     }
 
     @Test
@@ -173,14 +192,47 @@ class QueryControllerMvcTest {
         }
 
         @Bean
+        DataSource dataSource() {
+            DriverManagerDataSource dataSource = new DriverManagerDataSource(
+                    "jdbc:h2:mem:query-controller-mvc;MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", "");
+            Flyway.configure().dataSource(dataSource).load().migrate();
+            return dataSource;
+        }
+
+        @Bean
+        JdbcTemplate jdbcTemplate(DataSource dataSource) {
+            return new JdbcTemplate(dataSource);
+        }
+
+        @Bean
+        Clock clock() {
+            return Clock.fixed(Instant.parse("2026-08-16T02:00:00Z"), ZoneOffset.UTC);
+        }
+
+        @Bean
+        TablePolicyService tablePolicyService(JdbcTemplate jdbc, ObjectMapper json, Clock clock) {
+            return new TablePolicyService(jdbc, json, clock);
+        }
+
+        @Bean
+        QueryAuditService queryAuditService(JdbcTemplate jdbc, Clock clock) {
+            return new QueryAuditService(jdbc, clock);
+        }
+
+        @Bean
+        SqlAnalyzer sqlAnalyzer() {
+            return new SqlAnalyzer();
+        }
+
+        @Bean
         @Primary
-        QuerySubmissionService querySubmissionService(RecordingFlinkJobGateway flinkJobGateway) {
+        QuerySubmissionService querySubmissionService(RecordingFlinkJobGateway flinkJobGateway, Clock clock) {
             return new QuerySubmissionService(
                     new InMemoryQueryJobTransitionStore(),
                     flinkJobGateway,
                     new ResultPathFactory(URI.create("file:///shared/results/")),
                     new JobTokenService("mvc-test-secret"),
-                    Clock.fixed(Instant.parse("2026-08-16T02:00:00Z"), ZoneOffset.UTC));
+                    clock);
         }
     }
 

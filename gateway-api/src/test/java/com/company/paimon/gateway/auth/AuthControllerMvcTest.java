@@ -8,6 +8,8 @@ import com.nimbusds.jwt.SignedJWT;
 import com.jayway.jsonpath.JsonPath;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.job.QueryJob;
+import com.company.paimon.gateway.job.TrustedRequestContext;
+import com.company.paimon.gateway.policy.TablePolicyService;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -24,6 +26,7 @@ import org.springframework.http.MediaType;
 import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
@@ -64,9 +67,20 @@ class AuthControllerMvcTest {
     @Autowired
     private org.springframework.context.ApplicationContext applicationContext;
 
+    @Autowired
+    private JdbcTemplate jdbc;
+
+    @Autowired
+    private TablePolicyService policies;
+
     @BeforeEach
     void clearFlinkSubmissions() {
         flink.clear();
+        jdbc.update("DELETE FROM query_audit_event");
+        jdbc.update("DELETE FROM table_policy_version");
+        policies.put(new TrustedRequestContext("trusted-tenant", "trusted-requester"),
+                "sales", "reporting", "orders", 0,
+                new TablePolicyService.PolicyDefinition(true, true, false, List.of()));
     }
 
     @Test

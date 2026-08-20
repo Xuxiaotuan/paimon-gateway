@@ -1,5 +1,6 @@
 package com.company.paimon.gateway;
 
+import com.company.paimon.gateway.audit.QueryAuditService;
 import com.company.paimon.gateway.flink.Fabric8FlinkJobGateway;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.job.InMemoryQueryJobTransitionStore;
@@ -12,6 +13,7 @@ import com.company.paimon.gateway.result.ResultPathFactory;
 import com.company.paimon.gateway.result.JdbcQueryResultRepository;
 import com.company.paimon.gateway.result.QueryResultRepository;
 import com.company.paimon.gateway.result.ResultAccessService;
+import com.company.paimon.gateway.sql.SqlAnalyzer;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientBuilder;
 import org.springframework.beans.factory.annotation.Value;
@@ -66,6 +68,11 @@ public class GatewayRuntimeConfiguration {
     }
 
     @Bean
+    SqlAnalyzer sqlAnalyzer() {
+        return new SqlAnalyzer();
+    }
+
+    @Bean
     QueryResultRepository queryResultRepository(JdbcTemplate jdbcTemplate) {
         return new JdbcQueryResultRepository(jdbcTemplate);
     }
@@ -89,9 +96,10 @@ public class GatewayRuntimeConfiguration {
             JobTokenService jobTokens,
             Clock clock,
             RuntimeDescriptorSettings descriptorSettings,
-            ResultAccessService resultAccess) {
+            ResultAccessService resultAccess,
+            QueryAuditService audit) {
         return new QuerySubmissionService(
-                store, flink, resultPaths, jobTokens, clock, descriptorSettings, resultAccess);
+                store, flink, resultPaths, jobTokens, clock, descriptorSettings, resultAccess, audit);
     }
 
     @Bean
@@ -102,7 +110,10 @@ public class GatewayRuntimeConfiguration {
 
     @Bean
     QueryLifecycleService queryLifecycleService(
-            QuerySubmissionService submissions, QueryCleanupService cleanup, ResultAccessService resultAccess) {
-        return new QueryLifecycleService(submissions, cleanup, resultAccess);
+            QuerySubmissionService submissions,
+            QueryCleanupService cleanup,
+            ResultAccessService resultAccess,
+            QueryAuditService audit) {
+        return new QueryLifecycleService(submissions, cleanup, resultAccess, audit);
     }
 }

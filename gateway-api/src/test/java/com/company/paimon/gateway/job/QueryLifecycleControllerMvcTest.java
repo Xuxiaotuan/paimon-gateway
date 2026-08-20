@@ -1,12 +1,16 @@
 package com.company.paimon.gateway.job;
 
+import com.company.paimon.gateway.audit.QueryAuditService;
 import com.company.paimon.gateway.auth.SecurityConfig;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
+import com.company.paimon.gateway.policy.TablePolicyService;
 import com.company.paimon.gateway.result.JdbcQueryResultRepository;
 import com.company.paimon.gateway.result.QueryResultRepository;
 import com.company.paimon.gateway.result.ResultAccessService;
 import com.company.paimon.gateway.result.ResultDownloadController;
 import com.company.paimon.gateway.result.ResultPathFactory;
+import com.company.paimon.gateway.sql.SqlAnalyzer;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jayway.jsonpath.JsonPath;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
@@ -22,6 +26,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import javax.sql.DataSource;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -59,10 +64,21 @@ class QueryLifecycleControllerMvcTest {
     @Autowired
     private RecordingFlinkJobGateway flink;
 
+    @Autowired
+    private JdbcTemplate jdbc;
+
+    @Autowired
+    private TablePolicyService policies;
+
     @BeforeEach
     void resetContext() {
-        contexts.set(new TrustedRequestContext("tenant-a", "owner-a"));
+        TrustedRequestContext context = new TrustedRequestContext("tenant-a", "owner-a");
+        contexts.set(context);
         flink.clear();
+        jdbc.update("DELETE FROM query_audit_event");
+        jdbc.update("DELETE FROM table_policy_version");
+        policies.put(context, "sales", "reporting", "orders", 0,
+                new TablePolicyService.PolicyDefinition(true, true, false, List.of()));
     }
 
     @Test
@@ -156,11 +172,36 @@ class QueryLifecycleControllerMvcTest {
         }
 
         @Bean
-        QueryResultRepository queryResultRepository() {
+        DataSource dataSource() {
             DriverManagerDataSource dataSource = new DriverManagerDataSource(
                     "jdbc:h2:mem:lifecycle-mvc;MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", "");
             Flyway.configure().dataSource(dataSource).load().migrate();
-            return new JdbcQueryResultRepository(new JdbcTemplate(dataSource));
+            return dataSource;
+        }
+
+        @Bean
+        JdbcTemplate jdbcTemplate(DataSource dataSource) {
+            return new JdbcTemplate(dataSource);
+        }
+
+        @Bean
+        QueryResultRepository queryResultRepository(JdbcTemplate jdbc) {
+            return new JdbcQueryResultRepository(jdbc);
+        }
+
+        @Bean
+        TablePolicyService tablePolicyService(JdbcTemplate jdbc, ObjectMapper json, Clock clock) {
+            return new TablePolicyService(jdbc, json, clock);
+        }
+
+        @Bean
+        QueryAuditService queryAuditService(JdbcTemplate jdbc, Clock clock) {
+            return new QueryAuditService(jdbc, clock);
+        }
+
+        @Bean
+        SqlAnalyzer sqlAnalyzer() {
+            return new SqlAnalyzer();
         }
 
         @Bean
@@ -183,9 +224,9 @@ class QueryLifecycleControllerMvcTest {
         @Bean
         QuerySubmissionService querySubmissionService(
                 InMemoryQueryJobTransitionStore store, RecordingFlinkJobGateway flink, ResultPathFactory paths,
-                Clock clock, ResultAccessService access) {
+                Clock clock, ResultAccessService access, QueryAuditService audit) {
             return new QuerySubmissionService(store, flink, paths, new JobTokenService("mvc-job-secret"), clock,
-                    RuntimeDescriptorSettings.defaults(), access);
+                    RuntimeDescriptorSettings.defaults(), access, audit);
         }
 
         @Bean
@@ -196,8 +237,11 @@ class QueryLifecycleControllerMvcTest {
 
         @Bean
         QueryLifecycleService queryLifecycleService(
-                QuerySubmissionService submissions, QueryCleanupService cleanup, ResultAccessService access) {
-            return new QueryLifecycleService(submissions, cleanup, access);
+                QuerySubmissionService submissions,
+                QueryCleanupService cleanup,
+                ResultAccessService access,
+                QueryAuditService audit) {
+            return new QueryLifecycleService(submissions, cleanup, access, audit);
         }
     }
 

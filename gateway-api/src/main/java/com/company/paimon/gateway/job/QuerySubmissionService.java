@@ -1,5 +1,6 @@
 package com.company.paimon.gateway.job;
 
+import com.company.paimon.gateway.audit.QueryAuditService;
 import com.company.paimon.gateway.result.ResultPathFactory;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.result.ResultAccessService;
@@ -22,6 +23,7 @@ public final class QuerySubmissionService {
     private final Clock clock;
     private final RuntimeDescriptorSettings runtimeDescriptorSettings;
     private final ResultAccessService resultAccess;
+    private final CallbackAudit callbackAudit;
 
     public QuerySubmissionService(
             InMemoryQueryJobTransitionStore store,
@@ -47,6 +49,8 @@ public final class QuerySubmissionService {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
         this.resultAccess = null;
+        this.callbackAudit = (job, callback, applied) -> {
+        };
     }
 
     public QuerySubmissionService(
@@ -65,6 +69,29 @@ public final class QuerySubmissionService {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
         this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
+        this.callbackAudit = (job, callback, applied) -> {
+        };
+    }
+
+    public QuerySubmissionService(
+            InMemoryQueryJobTransitionStore store,
+            FlinkJobGateway flinkJobGateway,
+            ResultPathFactory resultPaths,
+            JobTokenService jobTokens,
+            Clock clock,
+            RuntimeDescriptorSettings runtimeDescriptorSettings,
+            ResultAccessService resultAccess,
+            QueryAuditService audit) {
+        this.store = Objects.requireNonNull(store, "store");
+        this.transitions = new QueryJobTransitionService(store, new QueryJobStateMachine(), clock);
+        this.flinkJobGateway = Objects.requireNonNull(flinkJobGateway, "flinkJobGateway");
+        this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
+        this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
+        this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
+        QueryAuditService requiredAudit = Objects.requireNonNull(audit, "audit");
+        this.callbackAudit = requiredAudit::recordCallback;
     }
 
     public synchronized QueryJob submit(QuerySubmission submission) {
@@ -97,6 +124,7 @@ public final class QuerySubmissionService {
         }
         QueryJobTransitionResult result = transitions.transition(new QueryJobTransition(
                 callback.queryId(), callback.attempt(), callback.eventId(), job.status(), callback.status()));
+        callbackAudit.record(result.job(), callback, result.applied());
         if (result.applied() && callback.status() == QueryStatus.FINISHED && callback.resultPath() != null) {
             if (resultAccess == null) {
                 throw new IllegalStateException("Result access service is not configured");
@@ -138,5 +166,10 @@ public final class QuerySubmissionService {
                 runtimeDescriptorSettings.maxRows(),
                 runtimeDescriptorSettings.callbackUrl(),
                 jobTokens.issue(job));
+    }
+
+    @FunctionalInterface
+    private interface CallbackAudit {
+        void record(QueryJob job, QueryCallback callback, boolean applied);
     }
 }

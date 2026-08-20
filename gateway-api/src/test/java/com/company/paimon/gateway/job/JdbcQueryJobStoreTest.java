@@ -65,6 +65,43 @@ class JdbcQueryJobStoreTest {
     }
 
     @Test
+    void v10AddsReconciliationIndex() {
+        JdbcTemplate jdbc = migratedJdbc("v10-schema");
+
+        assertThat(jdbc.queryForList(
+                "SELECT index_name FROM information_schema.indexes WHERE table_name = 'QUERY_JOB'",
+                String.class)).contains("IX_QUERY_JOB_RECONCILABLE");
+    }
+
+    @Test
+    void reconcilableJobsAreActiveDeterministicallyOrderedAndBounded() {
+        TestDatabase database = migratedDatabase("reconcilable-jobs");
+        QueryJobStore store = new JdbcQueryJobStore(database.jdbc(), database.transactions());
+        QuerySubmissionService submissions = service(
+                store, database, new RecordingGateway(), fixedClock(),
+                new QueryAuditService(database.jdbc(), fixedClock()));
+        QueryJob newest = submissions.submit(submission("reconcile-newest", "SELECT 1", "SELECT 1"));
+        QueryJob oldest = submissions.submit(submission("reconcile-oldest", "SELECT 2", "SELECT 2"));
+        QueryJob middle = submissions.submit(submission("reconcile-middle", "SELECT 3", "SELECT 3"));
+        QueryJob terminal = submissions.submit(submission("reconcile-terminal", "SELECT 4", "SELECT 4"));
+        database.jdbc().update("UPDATE query_job SET status = 'RUNNING', updated_at = ? WHERE query_id = ?",
+                java.sql.Timestamp.from(Instant.parse("2026-08-20T03:00:03Z")), newest.queryId());
+        database.jdbc().update("UPDATE query_job SET status = 'SUBMITTED', updated_at = ? WHERE query_id = ?",
+                java.sql.Timestamp.from(Instant.parse("2026-08-20T03:00:01Z")), oldest.queryId());
+        database.jdbc().update("UPDATE query_job SET status = 'RUNNING', updated_at = ? WHERE query_id = ?",
+                java.sql.Timestamp.from(Instant.parse("2026-08-20T03:00:02Z")), middle.queryId());
+        database.jdbc().update("UPDATE query_job SET status = 'FAILED', updated_at = ? WHERE query_id = ?",
+                java.sql.Timestamp.from(Instant.parse("2026-08-20T03:00:00Z")), terminal.queryId());
+
+        assertThat(store.reconcilable(2)).extracting(QueryJob::queryId)
+                .containsExactly(oldest.queryId(), middle.queryId());
+        assertThat(store.reconcilable(500)).extracting(QueryJob::status)
+                .containsOnly(QueryStatus.SUBMITTED, QueryStatus.RUNNING);
+        assertThatThrownBy(() -> store.reconcilable(0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store.reconcilable(501)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void failedDispatchIsRecoveredAfterRestartFromDurablePendingClaim() {
         TestDatabase database = migratedDatabase("restart-recovery");
         MutableClock clock = new MutableClock(Instant.parse("2026-08-20T03:00:00Z"));

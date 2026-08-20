@@ -259,6 +259,35 @@ class QuerySubmissionServiceTest {
     }
 
     @Test
+    void runtimeDescriptorRefreshesCallbackTokenForAFullLifetime() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-08-20T03:00:00Z"));
+        JobTokenService tokens = new JobTokenService(
+                "refreshing-job-token-secret", clock, java.time.Duration.ofHours(24));
+        QuerySubmissionService refreshing = new QuerySubmissionService(
+                new InMemoryQueryJobTransitionStore(),
+                new RecordingFlinkJobGateway(),
+                new ResultPathFactory(URI.create("file:///shared/results/")),
+                tokens,
+                clock);
+        QueryJob submitted = refreshing.submit(submission("refresh-callback-token"));
+        String launchToken = refreshing.jobToken(submitted);
+
+        clock.advance(java.time.Duration.ofHours(1));
+        String callbackToken = refreshing.runtimeDescriptor(
+                submitted.queryId(), submitted.attempt(), launchToken).jobToken();
+
+        assertThat(callbackToken).isNotEqualTo(launchToken);
+        clock.advance(java.time.Duration.ofHours(23));
+        assertThatThrownBy(() -> refreshing.runtimeDescriptor(
+                submitted.queryId(), submitted.attempt(), launchToken))
+                .isInstanceOf(SecurityException.class)
+                .hasMessage("Invalid job token");
+        assertThat(refreshing.applyCallback(new QueryCallback(
+                submitted.queryId(), submitted.attempt(), UUID.randomUUID(), RUNNING, callbackToken)).applied())
+                .isTrue();
+    }
+
+    @Test
     void acceptedFinishedCallbackPersistsValidatedResultMetadata() throws Exception {
         DriverManagerDataSource dataSource = new DriverManagerDataSource(
                 "jdbc:h2:mem:callback-result;MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", "");

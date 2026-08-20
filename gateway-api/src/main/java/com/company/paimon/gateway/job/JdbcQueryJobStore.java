@@ -95,6 +95,22 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     }
 
     @Override
+    public List<QueryJob> reconcilable(int limit) {
+        if (limit <= 0 || limit > 500) {
+            throw new IllegalArgumentException("limit must be between 1 and 500");
+        }
+        return jdbc.query("""
+                        SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
+                               catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
+                               max_rows_override
+                        FROM query_job
+                        WHERE status IN ('SUBMITTED', 'RUNNING')
+                        ORDER BY updated_at, query_id, attempt
+                        LIMIT ?
+                        """, this::job, limit);
+    }
+
+    @Override
     public List<QueryJob> pendingDispatches(Instant now, int limit) {
         Objects.requireNonNull(now, "now");
         if (limit <= 0) {

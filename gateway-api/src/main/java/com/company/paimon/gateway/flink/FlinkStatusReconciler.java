@@ -1,5 +1,6 @@
 package com.company.paimon.gateway.flink;
 
+import com.company.paimon.gateway.job.InvalidQueryJobTransitionException;
 import com.company.paimon.gateway.job.QueryJob;
 import com.company.paimon.gateway.job.QueryJobTransition;
 import com.company.paimon.gateway.job.QueryJobTransitionResult;
@@ -31,10 +32,41 @@ public final class FlinkStatusReconciler {
         if (terminalStatus.isEmpty()) {
             return Optional.empty();
         }
-        UUID eventId = eventId(sessionJob, terminalStatus.get());
-        QueryJobTransitionResult result = transitions.transition(new QueryJobTransition(
-                job.queryId(), job.attempt(), eventId, job.status(), terminalStatus.get()));
-        return result.applied() ? Optional.of(result) : Optional.empty();
+        QueryJob source = advanceSubmittedJob(job, sessionJob);
+        if (source == null) {
+            return Optional.empty();
+        }
+        try {
+            UUID eventId = eventId(sessionJob, terminalStatus.get());
+            QueryJobTransitionResult result = transitions.transition(new QueryJobTransition(
+                    source.queryId(), source.attempt(), eventId, source.status(), terminalStatus.get()));
+            return result.applied() ? Optional.of(result) : Optional.empty();
+        } catch (InvalidQueryJobTransitionException race) {
+            if (race.isPermanentTerminalRegression()) {
+                return Optional.empty();
+            }
+            throw race;
+        }
+    }
+
+    private QueryJob advanceSubmittedJob(QueryJob job, GenericKubernetesResource resource) {
+        if (job.status() != QueryStatus.SUBMITTED) {
+            return job;
+        }
+        try {
+            QueryJobTransitionResult running = transitions.transition(new QueryJobTransition(
+                    job.queryId(), job.attempt(), eventId(resource, QueryStatus.RUNNING),
+                    QueryStatus.SUBMITTED, QueryStatus.RUNNING));
+            return running.job();
+        } catch (InvalidQueryJobTransitionException race) {
+            if (race.currentStatus() == QueryStatus.RUNNING) {
+                return job.withStatus(QueryStatus.RUNNING, job.updatedAt());
+            }
+            if (race.isPermanentTerminalRegression()) {
+                return null;
+            }
+            throw race;
+        }
     }
 
     private boolean belongsTo(QueryJob job, GenericKubernetesResource sessionJob) {

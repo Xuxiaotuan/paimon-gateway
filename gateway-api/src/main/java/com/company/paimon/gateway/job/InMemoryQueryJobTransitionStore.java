@@ -194,6 +194,20 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     }
 
     @Override
+    public synchronized List<QueryJob> reconcilable(int limit) {
+        if (limit <= 0 || limit > 500) {
+            throw new IllegalArgumentException("limit must be between 1 and 500");
+        }
+        return jobs.values().stream()
+                .filter(job -> job.status() == QueryStatus.SUBMITTED || job.status() == QueryStatus.RUNNING)
+                .sorted(Comparator.comparing(QueryJob::updatedAt)
+                        .thenComparing(QueryJob::queryId)
+                        .thenComparingInt(QueryJob::attempt))
+                .limit(limit)
+                .toList();
+    }
+
+    @Override
     public synchronized QueryJobTransitionResult claimAndApply(
             QueryJobTransition transition,
             QueryJobStateMachine stateMachine,

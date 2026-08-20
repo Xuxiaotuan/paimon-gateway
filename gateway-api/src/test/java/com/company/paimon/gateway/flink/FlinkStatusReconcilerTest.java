@@ -4,6 +4,7 @@ import com.company.paimon.gateway.job.InMemoryQueryJobTransitionStore;
 import com.company.paimon.gateway.job.QueryJob;
 import com.company.paimon.gateway.job.QueryJobStateMachine;
 import com.company.paimon.gateway.job.QueryJobTransitionService;
+import com.company.paimon.gateway.job.QueryJobTransition;
 import io.fabric8.kubernetes.api.model.GenericKubernetesResource;
 import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
 import org.junit.jupiter.api.Test;
@@ -60,16 +61,38 @@ class FlinkStatusReconcilerTest {
     }
 
     @Test
+    void terminalCallbackWinningTheRaceIsNotOverwrittenByRecovery() {
+        QueryJob staleRunning = job(0);
+        store.save(staleRunning);
+        new QueryJobTransitionService(store, new QueryJobStateMachine(),
+                Clock.fixed(Instant.parse("2026-08-18T08:00:00Z"), ZoneOffset.UTC))
+                .transition(new QueryJobTransition(
+                        staleRunning.queryId(), staleRunning.attempt(), UUID.randomUUID(), RUNNING,
+                        com.company.paimon.gateway.job.QueryStatus.CANCELLED));
+
+        assertThat(reconciler.reconcile(staleRunning, sessionJob(staleRunning, "FINISHED", null))).isEmpty();
+        assertThat(store.find(staleRunning.queryId(), staleRunning.attempt()).status())
+                .isEqualTo(com.company.paimon.gateway.job.QueryStatus.CANCELLED);
+    }
+
+    @Test
     void createsSessionJobWithGatewayOwnershipLabels() {
         QueryJob job = job(0);
 
         GenericKubernetesResource sessionJob = Fabric8FlinkJobGateway.sessionJob(
-                job, URI.create("http://gateway.internal/"), "descriptor-token");
+                job,
+                URI.create("http://gateway.internal/"),
+                "descriptor-token",
+                "configured-session",
+                URI.create("local:///opt/flink/usrlib/configured-runner.jar"));
 
         assertThat(sessionJob.getMetadata().getLabels()).containsEntry("app.kubernetes.io/managed-by", "paimon-gateway")
                 .containsEntry("gateway/query-id", job.queryId().toString())
                 .containsEntry("gateway/attempt", "0");
         List<?> arguments = sessionJob.get("spec", "job", "args");
+        assertThat((Object) sessionJob.get("spec", "deploymentName")).isEqualTo("configured-session");
+        assertThat((Object) sessionJob.get("spec", "job", "jarURI"))
+                .isEqualTo("local:///opt/flink/usrlib/configured-runner.jar");
         assertThat(arguments).isEqualTo(List.of(
                         "--descriptor-url=http://gateway.internal/internal/query-jobs/" + job.queryId()
                                 + "/attempts/0/runtime-descriptor",
@@ -77,6 +100,8 @@ class FlinkStatusReconcilerTest {
                         "--callback-url=http://gateway.internal/internal/query-events",
                         "--query-id=" + job.queryId(),
                         "--attempt=0"));
+        assertThat(sessionJob.toString())
+                .doesNotContain(job.sql(), "policy-secret-sentinel", "access-key", "secret-key");
     }
 
     private QueryJob job(int attempt) {
@@ -85,7 +110,8 @@ class FlinkStatusReconcilerTest {
 
     private QueryJob job(UUID queryId, int attempt) {
         Instant createdAt = Instant.parse("2026-08-18T07:55:00Z");
-        return new QueryJob(queryId, attempt, RUNNING, "PREVIEW", "requester", "tenant", "{}",
+        return new QueryJob(queryId, attempt, RUNNING, "PREVIEW", "requester", "tenant",
+                "{\"token\":\"policy-secret-sentinel\"}",
                 "sales", "reporting", "SELECT order_id FROM orders LIMIT 10", null, createdAt, createdAt);
     }
 

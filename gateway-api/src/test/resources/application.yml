@@ -7,3 +7,6 @@ spring:
 gateway:
   auth:
     enabled: false
+
+flink:
+  recovery-enabled: false

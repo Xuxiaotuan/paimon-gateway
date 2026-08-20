@@ -3,15 +3,21 @@ package com.company.paimon.gateway;
 import com.company.paimon.gateway.common.ApiResponse;
 import com.company.paimon.gateway.flink.Fabric8FlinkJobGateway;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
+import com.company.paimon.gateway.flink.FlinkStatusRecovery;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.scheduling.annotation.ScheduledAnnotationBeanPostProcessor;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@SpringBootTest
+@SpringBootTest(properties = {
+        "flink.recovery-enabled=true",
+        "flink.recovery-batch-size=100",
+        "flink.recovery-interval-ms=30000"
+})
 class GatewayApplicationTest {
 
     @MockBean
@@ -20,9 +26,19 @@ class GatewayApplicationTest {
     @Autowired
     private FlinkJobGateway flinkJobGateway;
 
+    @Autowired
+    private FlinkStatusRecovery flinkStatusRecovery;
+
+    @Autowired
+    private ScheduledAnnotationBeanPostProcessor scheduledTasks;
+
     @Test
     void contextLoads() {
         assertThat(flinkJobGateway).isInstanceOf(Fabric8FlinkJobGateway.class);
+        assertThat(flinkStatusRecovery).isNotNull();
+        assertThat(scheduledTasks.getScheduledTasks())
+                .anySatisfy(task -> assertThat(task.toString())
+                        .contains("FlinkStatusRecovery.recoverScheduled"));
     }
 
     @Test

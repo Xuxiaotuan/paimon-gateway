@@ -26,6 +26,8 @@ done
 
 [[ -z "${GATEWAY_BASE_URL:-}" ]] || \
   fail "GATEWAY_BASE_URL is not accepted in live mode; the Gateway target must be resolved from Kubernetes Service"
+[[ -z "${E2E_LOCAL_PORT:-}" ]] || \
+  fail "E2E_LOCAL_PORT is not accepted; kubectl must assign the loopback port"
 
 context_lower="$(printf '%s' "$E2E_KUBE_CONTEXT" | tr '[:upper:]' '[:lower:]')"
 namespace_lower="$(printf '%s' "$E2E_NAMESPACE" | tr '[:upper:]' '[:lower:]')"
@@ -77,17 +79,12 @@ timeout_seconds="${E2E_TIMEOUT_SECONDS:-180}"
 (( timeout_seconds >= 10 && timeout_seconds <= 900 )) || \
   fail "E2E_TIMEOUT_SECONDS must be between 10 and 900"
 
-local_port="${E2E_LOCAL_PORT:-18080}"
-[[ "$local_port" =~ ^[0-9]+$ ]] || fail "E2E_LOCAL_PORT must be an integer"
-(( local_port >= 1024 && local_port <= 65535 )) || \
-  fail "E2E_LOCAL_PORT must be between 1024 and 65535"
 forward_timeout="${E2E_FORWARD_TIMEOUT_SECONDS:-30}"
 [[ "$forward_timeout" =~ ^[0-9]+$ ]] || fail "E2E_FORWARD_TIMEOUT_SECONDS must be an integer"
 (( forward_timeout >= 1 && forward_timeout <= 60 )) || \
   fail "E2E_FORWARD_TIMEOUT_SECONDS must be between 1 and 60"
-gateway_base="http://127.0.0.1:$local_port"
 
-echo "Live E2E target: context=$resolved_context namespace=$E2E_NAMESPACE service=$E2E_GATEWAY_SERVICE:$E2E_GATEWAY_SERVICE_PORT via=$gateway_base"
+echo "Live E2E target: context=$resolved_context namespace=$E2E_NAMESPACE service=$E2E_GATEWAY_SERVICE:$E2E_GATEWAY_SERVICE_PORT"
 echo "Actions: call the existing Gateway API; submit one Preview and one Export query; observe their Flink CR-backed lifecycle; cancel the Export query."
 echo "Resources: query-scoped FlinkSessionJob/FlinkDeployment resources created by Gateway in namespace $E2E_NAMESPACE."
 echo "Cleanup: best-effort cancellation of query IDs created by this script; no namespace, PVC, CRD, operator, or cluster-wide resource changes."
@@ -96,7 +93,17 @@ response_file="$(mktemp)"
 port_forward_log="$(mktemp)"
 created_queries=()
 access_token=""
+gateway_base=""
 port_forward_pid=""
+port_forward_alive() {
+  [[ -n "$port_forward_pid" ]] || return 1
+  kill -0 "$port_forward_pid" >/dev/null 2>&1 || return 1
+  local running_pid
+  while IFS= read -r running_pid; do
+    [[ "$running_pid" == "$port_forward_pid" ]] && return 0
+  done < <(jobs -pr)
+  return 1
+}
 cleanup() {
   local query_id
   if [[ -n "$access_token" ]]; then
@@ -107,8 +114,10 @@ cleanup() {
         "$gateway_base/api/queries/$query_id/cancel" >/dev/null 2>&1 || true
     done
   fi
-  if [[ -n "$port_forward_pid" ]] && kill -0 "$port_forward_pid" >/dev/null 2>&1; then
-    kill "$port_forward_pid" >/dev/null 2>&1 || true
+  if [[ -n "$port_forward_pid" ]]; then
+    if port_forward_alive; then
+      kill "$port_forward_pid" >/dev/null 2>&1 || true
+    fi
     wait "$port_forward_pid" >/dev/null 2>&1 || true
   fi
   rm -f "$response_file" "$port_forward_log"
@@ -117,29 +126,81 @@ trap cleanup EXIT
 
 kubectl --context "$resolved_context" -n "$E2E_NAMESPACE" port-forward \
   --address 127.0.0.1 "service/$E2E_GATEWAY_SERVICE" \
-  "$local_port:$E2E_GATEWAY_SERVICE_PORT" >"$port_forward_log" 2>&1 &
+  ":$E2E_GATEWAY_SERVICE_PORT" >"$port_forward_log" 2>&1 &
 port_forward_pid=$!
 forward_deadline=$((SECONDS + forward_timeout))
+forwarded_port=""
+loopback_forward_pattern="^Forwarding from 127\\.0\\.0\\.1:([0-9]+) -> ${E2E_GATEWAY_SERVICE_PORT}$"
+while (( SECONDS < forward_deadline )); do
+  binding_count=0
+  binding_port=""
+  invalid_loopback=false
+  non_loopback=false
+  while IFS= read -r forward_line; do
+    [[ "$forward_line" == "Forwarding from "* ]] || continue
+    if [[ "$forward_line" =~ $loopback_forward_pattern ]]; then
+      binding_count=$((binding_count + 1))
+      binding_port="${BASH_REMATCH[1]}"
+    elif [[ "$forward_line" == "Forwarding from 127.0.0.1:"* ]]; then
+      invalid_loopback=true
+    else
+      non_loopback=true
+    fi
+  done <"$port_forward_log"
+
+  [[ "$non_loopback" != "true" ]] || \
+    fail "Gateway Service port-forward reported a non-loopback binding"
+  [[ "$invalid_loopback" != "true" ]] || \
+    fail "Gateway Service port-forward reported an invalid local port"
+  (( binding_count <= 1 )) || \
+    fail "Gateway Service port-forward reported an ambiguous loopback binding"
+  if (( binding_count == 1 )); then
+    [[ "$binding_port" =~ ^[0-9]+$ ]] && \
+      (( binding_port >= 1 && binding_port <= 65535 )) || \
+      fail "Gateway Service port-forward reported an invalid local port"
+    if ! port_forward_alive; then
+      wait "$port_forward_pid" >/dev/null 2>&1 || true
+      fail "Gateway Service port-forward exited before readiness"
+    fi
+    forwarded_port="$binding_port"
+    break
+  fi
+  if ! port_forward_alive; then
+    wait "$port_forward_pid" >/dev/null 2>&1 || true
+    fail "Gateway Service port-forward exited before reporting a binding"
+  fi
+  sleep 0.05
+done
+[[ -n "$forwarded_port" ]] || \
+  fail "Gateway Service port-forward did not report a loopback binding within $forward_timeout seconds"
+
+health_url="http://127.0.0.1:$forwarded_port/actuator/health/readiness"
 forward_ready=false
 while (( SECONDS < forward_deadline )); do
-  if ! kill -0 "$port_forward_pid" >/dev/null 2>&1; then
+  if ! port_forward_alive; then
     wait "$port_forward_pid" >/dev/null 2>&1 || true
     fail "Gateway Service port-forward exited before readiness"
   fi
-  if curl --silent --show-error --fail --max-time 2 \
-      "$gateway_base/actuator/health/readiness" >/dev/null 2>&1; then
+  if curl --silent --show-error --fail --max-time 2 "$health_url" >/dev/null 2>&1; then
+    sleep 0.01
+    if ! port_forward_alive; then
+      wait "$port_forward_pid" >/dev/null 2>&1 || true
+      fail "Gateway Service port-forward exited during readiness"
+    fi
     forward_ready=true
     break
   fi
-  sleep 1
-done
-if [[ "$forward_ready" != "true" ]]; then
-  if ! kill -0 "$port_forward_pid" >/dev/null 2>&1; then
+  if ! port_forward_alive; then
     wait "$port_forward_pid" >/dev/null 2>&1 || true
-    fail "Gateway Service port-forward exited before readiness"
+    fail "Gateway Service port-forward exited during readiness"
   fi
+  sleep 0.05
+done
+[[ "$forward_ready" == "true" ]] || \
   fail "Gateway Service port-forward did not become healthy within $forward_timeout seconds"
-fi
+
+gateway_base="http://127.0.0.1:$forwarded_port"
+echo "Gateway Service binding: service=$E2E_GATEWAY_SERVICE:$E2E_GATEWAY_SERVICE_PORT via=$gateway_base"
 
 api_json() {
   local method="$1"

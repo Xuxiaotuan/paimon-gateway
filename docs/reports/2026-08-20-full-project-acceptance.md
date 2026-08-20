@@ -52,7 +52,7 @@ The entrypoint also scans runtime source and deployment files for committed priv
 | Deployment static | `infra/scripts/verify-deployment.sh` | passed | Compose rendering, Kustomize rendering, required mounts/security settings, secret-reference and proxy constraints; no cluster apply |
 | Gateway artifact | `jar tf ...gateway-api...jar` | `BOOT-INF/classes/` present | Spring Boot executable JAR structure |
 | QueryRunner artifact | `jar tf ...query-runner...jar` | `QueryRunner.class` present in the shaded artifact | Runner fat-JAR entry class packaging |
-| Live-gate negative/binding | `infra/e2e/live-gates-test.sh` | 19 refusal cases and 1 local-binding probe passed | Empty/production-like/default/ambiguous targets, arbitrary URLs, confirmation errors, missing Service, Service-port mismatch, port-forward failure, and health timeout fail closed; the permitted probe reaches login only through the selected Service's localhost port-forward |
+| Live-gate network acceptance | `infra/e2e/live-gates-test.sh` | 26 refusal/race cases and 1 complete local flow passed | A real loopback HTTP server and OS-assigned TCP proxy verify target gates, binding-log ownership, PID/readiness races, complete API flow, local absolute-download rewriting, and cleanup without contacting a cluster |
 | Scoped hygiene | secret/token/path scan and `git diff --check` | passed | No matched high-risk literals/local paths in runtime/deployment scope; no whitespace errors |
 
 No container image was started and no image-runtime health evidence was produced in this task. Deployment checks above are static, not runtime evidence.
@@ -87,11 +87,13 @@ The test does not add a production endpoint, a second query status model, or a f
 
 Any case-insensitive occurrence of `prod` (including `prod01`, `production01`, and mixed-case forms) is refused, as are default/system namespaces and targets without an explicit non-production marker. There is no override; consequently a name containing the literal substring `nonprod` is also refused by the stronger production-marker rule.
 
-The script does not accept `GATEWAY_BASE_URL` in live mode. It resolves the configured Service only with `kubectl --context <context> -n <namespace>`, verifies the configured port is exposed, and starts a bounded `127.0.0.1` port-forward to that exact Service. Login and all query/download operations use only the local forwarded origin. Service lookup, port-forward startup, and readiness health must succeed before the first POST. The cleanup trap cancels only query IDs created by the script, terminates the port-forward, and removes local temporary files.
+The script does not accept `GATEWAY_BASE_URL` or a caller-selected `E2E_LOCAL_PORT` in live mode. It resolves the configured Service only with `kubectl --context <context> -n <namespace>`, verifies the configured port is exposed, and invokes `kubectl port-forward --address 127.0.0.1 service/<service> :<remote-port>`. Kubectl therefore owns OS-level local-port selection.
+
+The script waits boundedly for exactly one `Forwarding from 127.0.0.1:<port> -> <remote-port>` log line, validates the parsed port range, and rejects missing, ambiguous, malformed, non-loopback, or wrong-destination bindings. It verifies the port-forward job is still running before readiness and immediately after a successful readiness response. Only then is the local Gateway origin constructed and credential-bearing calls permitted. Login and all query/download operations use that origin; absolute signed-download URLs are reduced to their validated Gateway path and fetched through the same local binding. The cleanup trap cancels only query IDs created by the script, waits for port-forward termination, and removes local temporary files.
 
 Before live API calls, the script prints the exact context, namespace, Service, local binding, query/CR effects, and cleanup behavior. It uses bounded polling and never installs CRDs/operators, applies manifests, creates namespaces/PVCs, or changes cluster-wide resources.
 
-Negative gates were executed; the positive live path was not.
+The gate test runs the real shell entrypoint against a real local HTTP server and a fake-kubectl process whose port-forward command creates an OS-assigned loopback TCP proxy. It exercises login, identity, metadata, Preview status/download, Export cancellation/status, audit, and cleanup; every HTTP request is asserted at that bound server. It also proves port-forward termination and temporary-file cleanup on success and failure. Unknown kubectl invocations fail. This is local transport evidence only: the positive path against a real cluster was not run.
 
 ## `external_blocked`
 

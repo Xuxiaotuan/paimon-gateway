@@ -10,7 +10,6 @@ spec:
   image: paimon-query-runner:1.0.0
   imagePullPolicy: IfNotPresent
   flinkVersion: v1_19
-  mode: kubernetes-session
   serviceAccount: flink-runtime
   flinkConfiguration:
     taskmanager.numberOfTaskSlots: "2"
@@ -20,6 +19,7 @@ spec:
       labels:
         app.kubernetes.io/name: paimon-query-runtime
         app.kubernetes.io/part-of: paimon-gateway
+        paimon.company.com/runtime: flink
     spec:
       automountServiceAccountToken: true
       securityContext:

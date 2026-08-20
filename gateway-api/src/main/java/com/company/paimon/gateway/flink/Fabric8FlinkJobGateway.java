@@ -31,6 +31,7 @@ public final class Fabric8FlinkJobGateway implements FlinkJobGateway {
             .withNamespaced(true)
             .build();
     private static final String MANAGED_BY_LABEL = "app.kubernetes.io/managed-by";
+    private static final String RUNTIME_LABEL = "paimon.company.com/runtime";
     private static final String QUERY_ID_LABEL = "gateway/query-id";
     private static final String ATTEMPT_LABEL = "gateway/attempt";
     private static final Pattern IMAGE_REFERENCE = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._/:@-]{0,511}");
@@ -180,19 +181,22 @@ public final class Fabric8FlinkJobGateway implements FlinkJobGateway {
                 "serviceAccount", serviceAccount,
                 "jobManager", Map.of("resource", Map.of("cpu", 1, "memory", "1024m")),
                 "taskManager", Map.of("resource", Map.of("cpu", 1, "memory", "2048m")),
-                "podTemplate", Map.of("spec", Map.of(
-                        "securityContext", Map.of(
-                                "runAsNonRoot", true,
-                                "seccompProfile", Map.of("type", "RuntimeDefault")),
-                        "containers", List.of(Map.of(
-                                "name", "flink-main-container",
+                "podTemplate", Map.of(
+                        "metadata", Map.of("labels", Map.of(RUNTIME_LABEL, "flink")),
+                        "spec", Map.of(
                                 "securityContext", Map.of(
-                                        "allowPrivilegeEscalation", false,
-                                        "capabilities", Map.of("drop", List.of("ALL"))),
-                                "volumeMounts", List.of(Map.of("name", "query-results", "mountPath", mountPath)))),
-                        "volumes", List.of(Map.of(
-                                "name", "query-results",
-                                "persistentVolumeClaim", Map.of("claimName", resultClaimName))))),
+                                        "runAsNonRoot", true,
+                                        "seccompProfile", Map.of("type", "RuntimeDefault")),
+                                "containers", List.of(Map.of(
+                                        "name", "flink-main-container",
+                                        "securityContext", Map.of(
+                                                "allowPrivilegeEscalation", false,
+                                                "capabilities", Map.of("drop", List.of("ALL"))),
+                                        "volumeMounts", List.of(
+                                                Map.of("name", "query-results", "mountPath", mountPath)))),
+                                "volumes", List.of(Map.of(
+                                        "name", "query-results",
+                                        "persistentVolumeClaim", Map.of("claimName", resultClaimName))))),
                 "job", Map.of(
                         "jarURI", runnerJarUri.toString(),
                         "entryClass", "com.company.paimon.runner.QueryRunner",

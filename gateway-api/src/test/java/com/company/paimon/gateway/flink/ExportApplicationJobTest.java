@@ -38,6 +38,11 @@ class ExportApplicationJobTest {
         assertThat(job.get("jarURI")).isEqualTo("local:///opt/flink/usrlib/configured-runner.jar");
         assertThat(job.get("entryClass")).isEqualTo("com.company.paimon.runner.QueryRunner");
         Map<?, ?> podTemplate = (Map<?, ?>) spec.get("podTemplate");
+        Map<?, ?> podMetadata = (Map<?, ?>) podTemplate.get("metadata");
+        assertThat(podMetadata).isNotNull();
+        Map<?, ?> podLabels = (Map<?, ?>) podMetadata.get("labels");
+        assertThat(podLabels).isNotNull();
+        assertThat(podLabels.get("paimon.company.com/runtime")).isEqualTo("flink");
         assertThat(podTemplate).extracting("spec").asString()
                 .contains("paimon-query-results", "/results", "runAsNonRoot", "RuntimeDefault",
                         "allowPrivilegeEscalation", "ALL");

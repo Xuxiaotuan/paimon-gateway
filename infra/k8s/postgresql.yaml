@@ -43,6 +43,7 @@ spec:
         runAsUser: 70
         runAsGroup: 70
         fsGroup: 70
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -87,9 +88,14 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
+            - name: runtime
+              mountPath: /var/run/postgresql
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: runtime
+          emptyDir:
+            sizeLimit: 16Mi
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi

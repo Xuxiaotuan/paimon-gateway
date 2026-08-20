@@ -62,7 +62,9 @@ spec:
         - protocol: TCP
           port: 8080
     - from:
-        - podSelector: {}
+        - podSelector:
+            matchLabels:
+              paimon.company.com/runtime: flink
       ports:
         - protocol: TCP
           port: 8080
@@ -112,6 +114,9 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: gateway-api
+        - podSelector:
+            matchLabels:
+              paimon.company.com/runtime: flink
       ports:
         - protocol: TCP
           port: 8090
@@ -142,18 +147,14 @@ metadata:
   namespace: paimon-gateway
 spec:
   podSelector:
-    matchExpressions:
-      - key: app.kubernetes.io/managed-by
-        operator: In
-        values: ["flink-kubernetes-operator", "paimon-gateway"]
+    matchLabels:
+      paimon.company.com/runtime: flink
   policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
         - podSelector:
-            matchExpressions:
-              - key: app.kubernetes.io/managed-by
-                operator: In
-                values: ["flink-kubernetes-operator", "paimon-gateway"]
+            matchLabels:
+              paimon.company.com/runtime: flink
     - from:
         - namespaceSelector:
             matchLabels:
@@ -171,10 +172,15 @@ spec:
           port: 8080
     - to:
         - podSelector:
-            matchExpressions:
-              - key: app.kubernetes.io/managed-by
-                operator: In
-                values: ["flink-kubernetes-operator", "paimon-gateway"]
+            matchLabels:
+              app.kubernetes.io/name: gravitino
+      ports:
+        - protocol: TCP
+          port: 8090
+    - to:
+        - podSelector:
+            matchLabels:
+              paimon.company.com/runtime: flink
     - to:
         - namespaceSelector:
             matchLabels:

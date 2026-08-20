@@ -192,15 +192,26 @@ public final class PaimonRuntimeMetadataService {
             throw new ResultUnavailableException();
         }
         try {
+            Path logicalBase = Path.of(resultPaths.baseUri()).toAbsolutePath().normalize();
             Path issuedRoot = Path.of(issuedRootUri).toAbsolutePath().normalize();
             Path output = Path.of(expected).toAbsolutePath().normalize();
+            if (!issuedRoot.startsWith(logicalBase)
+                    || issuedRoot.equals(logicalBase)
+                    || !output.getParent().equals(issuedRoot)) {
+                throw new ResultUnavailableException();
+            }
+            rejectSymbolicLinkComponents(logicalBase, issuedRoot);
             if (Files.isSymbolicLink(output)
                     || !Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS)) {
                 throw new ResultUnavailableException();
             }
+            Path realBase = logicalBase.toRealPath();
+            Path expectedRealRoot = realBase.resolve(logicalBase.relativize(issuedRoot)).normalize();
             Path realRoot = issuedRoot.toRealPath();
             Path realOutput = output.toRealPath();
-            if (!realOutput.startsWith(realRoot)
+            if (!expectedRealRoot.startsWith(realBase)
+                    || !realRoot.equals(expectedRealRoot)
+                    || !realOutput.startsWith(realRoot)
                     || Files.size(realOutput) != result.size()) {
                 throw new ResultUnavailableException();
             }
@@ -223,6 +234,16 @@ public final class PaimonRuntimeMetadataService {
             throw failure;
         } catch (IOException | RuntimeException failure) {
             throw new ResultUnavailableException(failure);
+        }
+    }
+
+    private static void rejectSymbolicLinkComponents(Path logicalBase, Path issuedRoot) {
+        Path current = logicalBase;
+        for (Path component : logicalBase.relativize(issuedRoot)) {
+            current = current.resolve(component);
+            if (Files.isSymbolicLink(current)) {
+                throw new ResultUnavailableException();
+            }
         }
     }
 

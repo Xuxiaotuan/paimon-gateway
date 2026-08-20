@@ -28,6 +28,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 
 import java.net.URI;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -50,6 +51,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 class PaimonRuntimeMetadataServiceTest {
 
@@ -59,9 +61,10 @@ class PaimonRuntimeMetadataServiceTest {
             new TrustedRequestContext("tenant-b", "requester-b");
 
     @TempDir
-    Path resultRoot;
+    Path tempDirectory;
 
     private final ObjectMapper json = new ObjectMapper();
+    private Path resultRoot;
     private MutableClock clock;
     private JdbcTemplate jdbc;
     private TablePolicyService policies;
@@ -73,7 +76,8 @@ class PaimonRuntimeMetadataServiceTest {
     private PaimonRuntimeMetadataService service;
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws Exception {
+        resultRoot = Files.createDirectory(tempDirectory.resolve("results"));
         DriverManagerDataSource dataSource = new DriverManagerDataSource(
                 "jdbc:h2:mem:runtime-metadata-" + UUID.randomUUID()
                         + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1",
@@ -556,6 +560,40 @@ class PaimonRuntimeMetadataServiceTest {
     }
 
     @Test
+    void symbolicLinkQueryDirectoryOutsideTrustedBaseRotatesToANewPendingQuery() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("snapshots");
+        Path output = resultOutput(finished);
+        Path queryDirectory = output.getParent().getParent();
+        Path outsideQueryDirectory = Files.createDirectory(tempDirectory.resolve("outside-query"));
+        Files.createDirectories(queryDirectory.getParent());
+        createSymbolicLinkOrSkip(queryDirectory, outsideQueryDirectory);
+        complete(finished, validResult("outside-query"));
+
+        PaimonRuntimeMetadataService.MetadataResult replacement = fetch("snapshots");
+
+        assertThat(replacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
+    }
+
+    @Test
+    void symbolicLinkAttemptDirectoryOutsideTrustedBaseRotatesToANewPendingQuery() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("schemas");
+        Path output = resultOutput(finished);
+        Path attemptDirectory = output.getParent();
+        Path outsideAttemptDirectory = Files.createDirectory(tempDirectory.resolve("outside-attempt"));
+        Files.createDirectories(attemptDirectory.getParent());
+        createSymbolicLinkOrSkip(attemptDirectory, outsideAttemptDirectory);
+        complete(finished, validResult("outside-attempt"));
+
+        PaimonRuntimeMetadataService.MetadataResult replacement = fetch("schemas");
+
+        assertThat(replacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
+    }
+
+    @Test
     void sameLengthPostPublicationMutationRotatesToANewPendingQuery() throws Exception {
         authorize(TENANT_A, "sales", "reporting", "orders", true, false);
         PaimonRuntimeMetadataService.MetadataResult finished = fetch("schemas");
@@ -693,6 +731,14 @@ class PaimonRuntimeMetadataServiceTest {
         QueryJob job = jobs.find(pending.queryId(), 0);
         return Path.of(URI.create(resultPaths.resultPath(
                 job.tenantId(), job.queryId(), job.attempt()))).resolve("data.json");
+    }
+
+    private static void createSymbolicLinkOrSkip(Path link, Path target) throws Exception {
+        try {
+            Files.createSymbolicLink(link, target.toAbsolutePath());
+        } catch (UnsupportedOperationException | SecurityException | FileSystemException unsupported) {
+            assumeTrue(false, "Symbolic links are unavailable on this test platform: " + unsupported.getMessage());
+        }
     }
 
     private void finishWithoutPublication(PaimonRuntimeMetadataService.MetadataResult pending) {

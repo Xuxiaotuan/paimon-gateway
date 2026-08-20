@@ -1,5 +1,6 @@
 package com.company.paimon.gateway.job;
 
+import com.company.paimon.gateway.auth.SecurityConfig;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.result.JdbcQueryResultRepository;
 import com.company.paimon.gateway.result.QueryResultRepository;
@@ -46,7 +47,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         RuntimeDescriptorController.class,
         QueryLifecycleController.class,
         ResultDownloadController.class})
-@Import(QueryLifecycleControllerMvcTest.TestConfig.class)
+@Import({QueryLifecycleControllerMvcTest.TestConfig.class, SecurityConfig.class})
 class QueryLifecycleControllerMvcTest {
 
     @Autowired

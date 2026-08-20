@@ -1,5 +1,6 @@
 package com.company.paimon.gateway.metadata;
 
+import com.company.paimon.gateway.auth.SecurityConfig;
 import com.company.paimon.gateway.job.TrustedRequestContext;
 import com.company.paimon.gateway.job.TrustedRequestContextResolver;
 import org.junit.jupiter.api.BeforeEach;
@@ -23,7 +24,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(MetadataController.class)
-@Import(MetadataControllerMvcTest.TestConfig.class)
+@Import({MetadataControllerMvcTest.TestConfig.class, SecurityConfig.class})
 class MetadataControllerMvcTest {
 
     @Autowired

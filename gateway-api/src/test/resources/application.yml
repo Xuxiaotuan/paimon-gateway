@@ -3,3 +3,7 @@ spring:
     url: jdbc:h2:mem:gateway-tests;MODE=PostgreSQL;DB_CLOSE_DELAY=-1
     username: sa
     password:
+
+gateway:
+  auth:
+    enabled: false

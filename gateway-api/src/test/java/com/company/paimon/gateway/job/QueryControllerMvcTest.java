@@ -1,5 +1,6 @@
 package com.company.paimon.gateway.job;
 
+import com.company.paimon.gateway.auth.SecurityConfig;
 import com.company.paimon.gateway.result.ResultPathFactory;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.jayway.jsonpath.JsonPath;
@@ -31,7 +32,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest({QueryController.class, RunnerCallbackController.class, RuntimeDescriptorController.class})
-@Import(QueryControllerMvcTest.TestConfig.class)
+@Import({QueryControllerMvcTest.TestConfig.class, SecurityConfig.class})
 class QueryControllerMvcTest {
 
     @Autowired

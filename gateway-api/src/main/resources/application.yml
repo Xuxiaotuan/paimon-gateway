@@ -13,6 +13,14 @@ metadata:
 gateway:
   base-url: ${GATEWAY_BASE_URL:http://localhost:8080}
   job-token-secret: ${GATEWAY_JOB_TOKEN_SECRET:local-development-job-token-secret}
+  auth:
+    enabled: ${GATEWAY_AUTH_ENABLED:true}
+    jwt-secret: ${GATEWAY_AUTH_JWT_SECRET:}
+    bootstrap:
+      username: ${GATEWAY_AUTH_BOOTSTRAP_USERNAME:}
+      password: ${GATEWAY_AUTH_BOOTSTRAP_PASSWORD:}
+      tenant-id: ${GATEWAY_AUTH_BOOTSTRAP_TENANT_ID:}
+      requester-id: ${GATEWAY_AUTH_BOOTSTRAP_REQUESTER_ID:}
 
 flink:
   namespace: ${FLINK_NAMESPACE:paimon-gateway}

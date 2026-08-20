@@ -52,7 +52,7 @@ The entrypoint also scans runtime source and deployment files for committed priv
 | Deployment static | `infra/scripts/verify-deployment.sh` | passed | Compose rendering, Kustomize rendering, required mounts/security settings, secret-reference and proxy constraints; no cluster apply |
 | Gateway artifact | `jar tf ...gateway-api...jar` | `BOOT-INF/classes/` present | Spring Boot executable JAR structure |
 | QueryRunner artifact | `jar tf ...query-runner...jar` | `QueryRunner.class` present in the shaded artifact | Runner fat-JAR entry class packaging |
-| Live-gate negative | `infra/e2e/live-gates-test.sh` | 4 refusal cases passed | Default, missing-target, production-like target, and incorrect-confirmation paths fail before HTTP or Kubernetes calls |
+| Live-gate negative/binding | `infra/e2e/live-gates-test.sh` | 19 refusal cases and 1 local-binding probe passed | Empty/production-like/default/ambiguous targets, arbitrary URLs, confirmation errors, missing Service, Service-port mismatch, port-forward failure, and health timeout fail closed; the permitted probe reaches login only through the selected Service's localhost port-forward |
 | Scoped hygiene | secret/token/path scan and `git diff --check` | passed | No matched high-risk literals/local paths in runtime/deployment scope; no whitespace errors |
 
 No container image was started and no image-runtime health evidence was produced in this task. Deployment checks above are static, not runtime evidence.
@@ -80,12 +80,16 @@ The test does not add a production endpoint, a second query status model, or a f
 `infra/e2e/preview-export-cancel.sh` is the live non-production flow. It is not run by default. Live execution requires all of:
 
 - `LIVE_E2E=true`;
-- explicit `E2E_KUBE_CONTEXT` and non-default `E2E_NAMESPACE`;
-- an HTTP(S) Gateway endpoint and bootstrap credentials;
+- explicit `E2E_KUBE_CONTEXT` and `E2E_NAMESPACE`, each containing one of `dev`, `development`, `stage`, `staging`, `test`, `qa`, `sandbox`, or `local` as a delimited marker;
+- explicit `E2E_GATEWAY_SERVICE` and numeric `E2E_GATEWAY_SERVICE_PORT`, plus bootstrap credentials;
 - explicit catalog, schema, and table identifiers;
-- exact confirmation `RUN LIVE E2E context=<resolved-context> namespace=<namespace>`.
+- exact confirmation `RUN LIVE E2E context=<resolved-context> namespace=<namespace> service=<service>:<port> actions=preview,export,cancel,audit`.
 
-Targets with `prod` or `production` markers and Kubernetes default/system namespaces are refused. Before live API calls, the script prints the exact context, namespace, query/CR effects, and cleanup behavior. It uses bounded polling and best-effort cancellation of only query IDs it created. It never installs CRDs/operators, applies manifests, creates namespaces/PVCs, or changes cluster-wide resources.
+Any case-insensitive occurrence of `prod` (including `prod01`, `production01`, and mixed-case forms) is refused, as are default/system namespaces and targets without an explicit non-production marker. There is no override; consequently a name containing the literal substring `nonprod` is also refused by the stronger production-marker rule.
+
+The script does not accept `GATEWAY_BASE_URL` in live mode. It resolves the configured Service only with `kubectl --context <context> -n <namespace>`, verifies the configured port is exposed, and starts a bounded `127.0.0.1` port-forward to that exact Service. Login and all query/download operations use only the local forwarded origin. Service lookup, port-forward startup, and readiness health must succeed before the first POST. The cleanup trap cancels only query IDs created by the script, terminates the port-forward, and removes local temporary files.
+
+Before live API calls, the script prints the exact context, namespace, Service, local binding, query/CR effects, and cleanup behavior. It uses bounded polling and never installs CRDs/operators, applies manifests, creates namespaces/PVCs, or changes cluster-wide resources.
 
 Negative gates were executed; the positive live path was not.
 

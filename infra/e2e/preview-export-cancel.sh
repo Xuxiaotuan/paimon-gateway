@@ -11,7 +11,8 @@ fail() {
 required=(
   E2E_KUBE_CONTEXT
   E2E_NAMESPACE
-  GATEWAY_BASE_URL
+  E2E_GATEWAY_SERVICE
+  E2E_GATEWAY_SERVICE_PORT
   E2E_USERNAME
   E2E_PASSWORD
   E2E_CATALOG
@@ -23,18 +24,33 @@ for variable in "${required[@]}"; do
   [[ -n "${!variable:-}" ]] || fail "$variable is required; no live actions were performed"
 done
 
-target_marker="$(printf '%s/%s' "$E2E_KUBE_CONTEXT" "$E2E_NAMESPACE" | tr '[:upper:]' '[:lower:]')"
-if [[ "$target_marker" =~ (^|[-_./])(prod|production)([-_./]|$) ]]; then
+[[ -z "${GATEWAY_BASE_URL:-}" ]] || \
+  fail "GATEWAY_BASE_URL is not accepted in live mode; the Gateway target must be resolved from Kubernetes Service"
+
+context_lower="$(printf '%s' "$E2E_KUBE_CONTEXT" | tr '[:upper:]' '[:lower:]')"
+namespace_lower="$(printf '%s' "$E2E_NAMESPACE" | tr '[:upper:]' '[:lower:]')"
+if [[ "$context_lower" == *prod* || "$namespace_lower" == *prod* ]]; then
   fail "production-like context or namespace is forbidden; no live actions were performed"
 fi
-namespace_lower="$(printf '%s' "$E2E_NAMESPACE" | tr '[:upper:]' '[:lower:]')"
-case "$namespace_lower" in
-  default|kube-system|kube-public|kube-node-lease)
-    fail "empty/default/system namespaces are forbidden; no live actions were performed"
+case "$context_lower/$namespace_lower" in
+  default/*|*/default|*/kube-system|*/kube-public|*/kube-node-lease)
+    fail "empty/default context or namespace is forbidden; no live actions were performed"
     ;;
 esac
+nonproduction_marker='(^|[-_./])(dev|development|stage|staging|test|qa|sandbox|local)([-_./]|$)'
+if [[ ! "$context_lower" =~ $nonproduction_marker || ! "$namespace_lower" =~ $nonproduction_marker ]]; then
+  fail "context and namespace must each contain an explicit nonproduction marker; no live actions were performed"
+fi
 
-expected_confirmation="RUN LIVE E2E context=$E2E_KUBE_CONTEXT namespace=$E2E_NAMESPACE"
+[[ "$E2E_GATEWAY_SERVICE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || \
+  fail "E2E_GATEWAY_SERVICE must be a lowercase Kubernetes Service name"
+[[ "$E2E_GATEWAY_SERVICE_PORT" =~ ^[0-9]+$ ]] || \
+  fail "E2E_GATEWAY_SERVICE_PORT must be an integer"
+(( E2E_GATEWAY_SERVICE_PORT >= 1 && E2E_GATEWAY_SERVICE_PORT <= 65535 )) || \
+  fail "E2E_GATEWAY_SERVICE_PORT must be between 1 and 65535"
+
+live_actions="preview,export,cancel,audit"
+expected_confirmation="RUN LIVE E2E context=$E2E_KUBE_CONTEXT namespace=$E2E_NAMESPACE service=$E2E_GATEWAY_SERVICE:$E2E_GATEWAY_SERVICE_PORT actions=$live_actions"
 [[ "$LIVE_E2E_CONFIRM" == "$expected_confirmation" ]] || \
   fail "LIVE_E2E_CONFIRM must exactly equal: $expected_confirmation"
 
@@ -48,26 +64,39 @@ done
 resolved_context="$(kubectl config get-contexts "$E2E_KUBE_CONTEXT" -o name)"
 [[ "$resolved_context" == "$E2E_KUBE_CONTEXT" ]] || fail "requested Kubernetes context does not exist"
 kubectl --context "$resolved_context" get namespace "$E2E_NAMESPACE" -o name >/dev/null
+if ! service_ports="$(kubectl --context "$resolved_context" -n "$E2E_NAMESPACE" \
+    get service "$E2E_GATEWAY_SERVICE" \
+    -o 'jsonpath={range .spec.ports[*]}{.name}{"="}{.port}{"\n"}{end}')"; then
+  fail "configured Gateway Service does not exist in context=$resolved_context namespace=$E2E_NAMESPACE"
+fi
+grep -Eq "^[^=]*=${E2E_GATEWAY_SERVICE_PORT}$" <<<"$service_ports" || \
+  fail "configured Gateway Service does not expose port $E2E_GATEWAY_SERVICE_PORT"
 
 timeout_seconds="${E2E_TIMEOUT_SECONDS:-180}"
 [[ "$timeout_seconds" =~ ^[0-9]+$ ]] || fail "E2E_TIMEOUT_SECONDS must be an integer"
 (( timeout_seconds >= 10 && timeout_seconds <= 900 )) || \
   fail "E2E_TIMEOUT_SECONDS must be between 10 and 900"
 
-gateway_base="${GATEWAY_BASE_URL%/}"
-case "$gateway_base" in
-  http://*|https://*) ;;
-  *) fail "GATEWAY_BASE_URL must be an absolute HTTP(S) URL" ;;
-esac
+local_port="${E2E_LOCAL_PORT:-18080}"
+[[ "$local_port" =~ ^[0-9]+$ ]] || fail "E2E_LOCAL_PORT must be an integer"
+(( local_port >= 1024 && local_port <= 65535 )) || \
+  fail "E2E_LOCAL_PORT must be between 1024 and 65535"
+forward_timeout="${E2E_FORWARD_TIMEOUT_SECONDS:-30}"
+[[ "$forward_timeout" =~ ^[0-9]+$ ]] || fail "E2E_FORWARD_TIMEOUT_SECONDS must be an integer"
+(( forward_timeout >= 1 && forward_timeout <= 60 )) || \
+  fail "E2E_FORWARD_TIMEOUT_SECONDS must be between 1 and 60"
+gateway_base="http://127.0.0.1:$local_port"
 
-echo "Live E2E target: context=$resolved_context namespace=$E2E_NAMESPACE"
+echo "Live E2E target: context=$resolved_context namespace=$E2E_NAMESPACE service=$E2E_GATEWAY_SERVICE:$E2E_GATEWAY_SERVICE_PORT via=$gateway_base"
 echo "Actions: call the existing Gateway API; submit one Preview and one Export query; observe their Flink CR-backed lifecycle; cancel the Export query."
 echo "Resources: query-scoped FlinkSessionJob/FlinkDeployment resources created by Gateway in namespace $E2E_NAMESPACE."
 echo "Cleanup: best-effort cancellation of query IDs created by this script; no namespace, PVC, CRD, operator, or cluster-wide resource changes."
 
 response_file="$(mktemp)"
+port_forward_log="$(mktemp)"
 created_queries=()
 access_token=""
+port_forward_pid=""
 cleanup() {
   local query_id
   if [[ -n "$access_token" ]]; then
@@ -78,9 +107,39 @@ cleanup() {
         "$gateway_base/api/queries/$query_id/cancel" >/dev/null 2>&1 || true
     done
   fi
-  rm -f "$response_file"
+  if [[ -n "$port_forward_pid" ]] && kill -0 "$port_forward_pid" >/dev/null 2>&1; then
+    kill "$port_forward_pid" >/dev/null 2>&1 || true
+    wait "$port_forward_pid" >/dev/null 2>&1 || true
+  fi
+  rm -f "$response_file" "$port_forward_log"
 }
 trap cleanup EXIT
+
+kubectl --context "$resolved_context" -n "$E2E_NAMESPACE" port-forward \
+  --address 127.0.0.1 "service/$E2E_GATEWAY_SERVICE" \
+  "$local_port:$E2E_GATEWAY_SERVICE_PORT" >"$port_forward_log" 2>&1 &
+port_forward_pid=$!
+forward_deadline=$((SECONDS + forward_timeout))
+forward_ready=false
+while (( SECONDS < forward_deadline )); do
+  if ! kill -0 "$port_forward_pid" >/dev/null 2>&1; then
+    wait "$port_forward_pid" >/dev/null 2>&1 || true
+    fail "Gateway Service port-forward exited before readiness"
+  fi
+  if curl --silent --show-error --fail --max-time 2 \
+      "$gateway_base/actuator/health/readiness" >/dev/null 2>&1; then
+    forward_ready=true
+    break
+  fi
+  sleep 1
+done
+if [[ "$forward_ready" != "true" ]]; then
+  if ! kill -0 "$port_forward_pid" >/dev/null 2>&1; then
+    wait "$port_forward_pid" >/dev/null 2>&1 || true
+    fail "Gateway Service port-forward exited before readiness"
+  fi
+  fail "Gateway Service port-forward did not become healthy within $forward_timeout seconds"
+fi
 
 api_json() {
   local method="$1"
@@ -139,11 +198,23 @@ preview_status="$(wait_for_terminal "$preview_id")"
 api_json GET "/api/queries/$preview_id/download"
 download_url="$(jq -er '.downloadUrl' "$response_file")"
 case "$download_url" in
-  "$gateway_base"/*) ;;
-  *) fail "signed download URL does not use the configured Gateway origin" ;;
+  /api/query-results/download*)
+    download_path="$download_url"
+    ;;
+  http://*|https://*)
+    download_authority_and_path="${download_url#*://}"
+    download_path="/${download_authority_and_path#*/}"
+    ;;
+  *)
+    fail "signed download URL has an unsupported form"
+    ;;
+esac
+case "$download_path" in
+  /api/query-results/download*) ;;
+  *) fail "signed download URL does not target the Gateway result endpoint" ;;
 esac
 curl --silent --show-error --fail --max-time 30 -H "Authorization: Bearer $access_token" \
-  "$download_url" >/dev/null
+  "$gateway_base$download_path" >/dev/null
 
 export_body="$(jq -nc \
   --arg catalog "$E2E_CATALOG" --arg schema "$E2E_SCHEMA" --arg sql "$query_sql" \
@@ -159,4 +230,4 @@ api_json GET "/api/audit?limit=100"
 jq -e --arg preview "$preview_id" --arg export "$export_id" \
   'any(.[]; .queryId == $preview) and any(.[]; .queryId == $export)' "$response_file" >/dev/null
 
-echo "Live Preview/Export/cancel flow completed for context=$resolved_context namespace=$E2E_NAMESPACE"
+echo "Live Preview/Export/cancel flow completed for context=$resolved_context namespace=$E2E_NAMESPACE service=$E2E_GATEWAY_SERVICE:$E2E_GATEWAY_SERVICE_PORT"

@@ -96,6 +96,16 @@ class QueryControllerMvcTest {
     }
 
     @Test
+    void publicQueryEndpointRejectsRuntimeMetadataIntentWithoutCreatingJob() throws Exception {
+        submit("request-key-runtime-metadata", "{\"intent\":\"RUNTIME_METADATA\",\"catalog\":\"sales\","
+                        + "\"schema\":\"reporting\",\"sql\":\"SELECT * FROM orders$snapshots\"}")
+                .andExpect(status().isBadRequest());
+
+        assertThat(flink.submissions).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM query_job", Integer.class)).isZero();
+    }
+
+    @Test
     void duplicateCallbackReturnsAppliedFalse() throws Exception {
         String queryId = queryId(submit("request-key-duplicate-callback", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\",\"catalog\":\"sales\",\"schema\":\"reporting\",\"sql\":\"SELECT order_id FROM orders LIMIT 10\"}").andReturn());
         FlinkSubmission submission = flink.submissions.get(0);

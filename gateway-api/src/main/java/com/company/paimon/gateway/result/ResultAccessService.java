@@ -181,7 +181,7 @@ public final class ResultAccessService {
     }
 
     private static String fileName(String intent, String format) {
-        if ("PREVIEW".equals(intent)) {
+        if ("PREVIEW".equals(intent) || "RUNTIME_METADATA".equals(intent)) {
             return "data.json";
         }
         return switch (format) {

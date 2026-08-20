@@ -69,7 +69,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT j.query_id, j.attempt, j.status, j.intent, j.requester_id, j.tenant_id,
                                j.policy_snapshot, j.catalog, j.schema_name, j.approved_sql, j.cr_name,
-                               j.created_at, j.updated_at, j.export_format
+                               j.created_at, j.updated_at, j.export_format, j.max_rows_override
                         FROM query_dispatch_outbox d
                         JOIN query_job j ON j.query_id = d.query_id AND j.attempt = d.attempt
                         WHERE j.status IN ('SUBMITTED', 'RUNNING')
@@ -93,7 +93,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT j.query_id, j.attempt, j.status, j.intent, j.requester_id, j.tenant_id,
                                j.policy_snapshot, j.catalog, j.schema_name, j.approved_sql, j.cr_name,
-                               j.created_at, j.updated_at, j.export_format
+                               j.created_at, j.updated_at, j.export_format, j.max_rows_override
                         FROM query_dispatch_outbox d
                         JOIN query_job j ON j.query_id = d.query_id AND j.attempt = d.attempt
                         WHERE d.dispatch_state = 'CANCEL_PENDING'
@@ -254,13 +254,14 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         jdbc.update("""
                         INSERT INTO query_job (
                             query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
-                            catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format)
-                        VALUES (?, ?, ?, ?, ?, ?, CAST(? AS JSONB), ?, ?, ?, ?, ?, ?, ?)
+                            catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
+                            max_rows_override)
+                        VALUES (?, ?, ?, ?, ?, ?, CAST(? AS JSONB), ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                 submitted.queryId(), submitted.attempt(), submitted.status().name(), submitted.intent(),
                 submitted.requesterId(), submitted.tenantId(), submitted.policySnapshot(), submitted.catalog(),
                 submitted.schema(), submitted.sql(), submitted.crName(), timestamp(submitted.createdAt()),
-                timestamp(submitted.updatedAt()), submitted.exportFormat());
+                timestamp(submitted.updatedAt()), submitted.exportFormat(), submitted.maxRowsOverride());
         jdbc.update("""
                         INSERT INTO query_job_transition_event (
                             query_id, attempt, event_id, from_status, to_status, created_at)
@@ -315,7 +316,8 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT j.query_id, j.attempt, j.status, j.intent, j.requester_id, j.tenant_id,
                                j.policy_snapshot, j.catalog, j.schema_name, j.approved_sql, j.cr_name,
-                               j.created_at, j.updated_at, j.export_format, c.submission_fingerprint_sha256
+                               j.created_at, j.updated_at, j.export_format, j.max_rows_override,
+                               c.submission_fingerprint_sha256
                         FROM query_submission_claim c
                         JOIN query_job j ON j.query_id = c.query_id AND j.attempt = c.attempt
                         WHERE c.tenant_id = ? AND c.idempotency_key = ?
@@ -367,7 +369,8 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     private QueryJob lockJob(UUID queryId, int attempt) {
         return jdbc.query("""
                         SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
-                               catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format
+                               catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
+                               max_rows_override
                         FROM query_job
                         WHERE query_id = ? AND attempt = ?
                         FOR UPDATE
@@ -378,7 +381,8 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     private List<QueryJob> findOptional(UUID queryId, int attempt) {
         return jdbc.query("""
                         SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
-                               catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format
+                               catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
+                               max_rows_override
                         FROM query_job
                         WHERE query_id = ? AND attempt = ?
                 """, this::job, queryId, attempt);
@@ -409,7 +413,8 @@ public final class JdbcQueryJobStore implements QueryJobStore {
                 resultSet.getString("cr_name"),
                 resultSet.getTimestamp("created_at").toInstant(),
                 resultSet.getTimestamp("updated_at").toInstant(),
-                resultSet.getString("export_format"));
+                resultSet.getString("export_format"),
+                resultSet.getObject("max_rows_override", Integer.class));
     }
 
     private static String submissionFingerprint(QueryJob job, String originalSqlSha256) {
@@ -423,6 +428,9 @@ public final class JdbcQueryJobStore implements QueryJobStore {
             update(digest, job.schema());
             update(digest, job.sql());
             update(digest, job.exportFormat());
+            if (job.maxRowsOverride() != null) {
+                update(digest, Integer.toString(job.maxRowsOverride()));
+            }
             update(digest, originalSqlSha256);
             return java.util.HexFormat.of().formatHex(digest.digest());
         } catch (GeneralSecurityException exception) {

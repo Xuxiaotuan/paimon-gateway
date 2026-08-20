@@ -65,19 +65,8 @@ public final class QueryRunner {
             tableEnvironment.useCatalog(descriptor.catalog());
             tableEnvironment.useDatabase(descriptor.schema());
             TableResult result = tableEnvironment.executeSql(descriptor.sql());
-            Path output;
-            String resultFormat;
-            if ("PREVIEW".equals(descriptor.intent())) {
-                output = outputFile(descriptor.resultPath());
-                new PreviewResultWriter(json).write(result, output, descriptor.maxRows());
-                resultFormat = "JSON";
-            } else if ("EXPORT".equals(descriptor.intent())) {
-                resultFormat = descriptor.exportFormat();
-                output = new ExportResultWriter().write(result, outputDirectory(descriptor.resultPath()), resultFormat);
-            } else {
-                throw new IllegalArgumentException("Unsupported descriptor intent: " + descriptor.intent());
-            }
-            client.callback(descriptor, "FINISHED", output.toUri(), resultFormat);
+            ResultOutput output = writeResult(descriptor, result, json);
+            client.callback(descriptor, "FINISHED", output.path().toUri(), output.format());
         } catch (Exception failure) {
             try {
                 client.callback(descriptor, "FAILED");
@@ -86,6 +75,24 @@ public final class QueryRunner {
             }
             throw failure;
         }
+    }
+
+    static ResultOutput writeResult(
+            TaskDescriptorClient.TaskDescriptor descriptor,
+            TableResult result,
+            ObjectMapper json) throws Exception {
+        if ("PREVIEW".equals(descriptor.intent()) || "RUNTIME_METADATA".equals(descriptor.intent())) {
+            Path output = outputFile(descriptor.resultPath());
+            new PreviewResultWriter(json).write(result, output, descriptor.maxRows());
+            return new ResultOutput(output, "JSON");
+        }
+        if ("EXPORT".equals(descriptor.intent())) {
+            String format = descriptor.exportFormat();
+            Path output = new ExportResultWriter().write(
+                    result, outputDirectory(descriptor.resultPath()), format);
+            return new ResultOutput(output, format);
+        }
+        throw new IllegalArgumentException("Unsupported descriptor intent: " + descriptor.intent());
     }
 
     private static IllegalArgumentException usage() {
@@ -124,6 +131,13 @@ public final class QueryRunner {
             if (jobToken == null || jobToken.isBlank()) {
                 throw new IllegalArgumentException("jobToken must not be blank");
             }
+        }
+    }
+
+    record ResultOutput(Path path, String format) {
+        ResultOutput {
+            Objects.requireNonNull(path, "path");
+            Objects.requireNonNull(format, "format");
         }
     }
 }

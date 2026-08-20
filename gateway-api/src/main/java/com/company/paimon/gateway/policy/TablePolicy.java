@@ -24,6 +24,7 @@ public record TablePolicy(
         return switch (intent) {
             case PREVIEW -> previewAllowed;
             case EXPORT -> exportAllowed;
+            case RUNTIME_METADATA -> false;
         };
     }
 }

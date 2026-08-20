@@ -59,6 +59,11 @@ public final class QueryController {
             audit.recordRejected(context, request.sql(), "MALFORMED_INTENT");
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Query intent is invalid", exception);
         }
+        if (intent == QueryIntent.RUNTIME_METADATA) {
+            audit.recordRejected(context, request.sql(), "MALFORMED_INTENT");
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "Runtime metadata intent is server-only");
+        }
 
         List<TablePolicyService.VersionedPolicy> currentPolicies = policies.current(context.tenantId());
         SqlAnalysis analysis = sqlAnalyzer.analyze(

@@ -1,6 +1,7 @@
 package com.company.paimon.gateway.job;
 
 import java.util.Objects;
+import java.util.UUID;
 
 public record QuerySubmission(
         String tenantId,
@@ -12,7 +13,9 @@ public record QuerySubmission(
         String schema,
         String sql,
         String exportFormat,
-        String originalSql) {
+        String originalSql,
+        UUID queryId,
+        Integer maxRowsOverride) {
 
     public QuerySubmission {
         requireText(tenantId, "tenantId");
@@ -25,6 +28,24 @@ public record QuerySubmission(
         requireText(sql, "sql");
         requireText(originalSql, "originalSql");
         exportFormat = normalizeExportFormat(exportFormat);
+        if (maxRowsOverride != null && maxRowsOverride < 1) {
+            throw new IllegalArgumentException("maxRowsOverride must be positive");
+        }
+    }
+
+    public QuerySubmission(
+            String tenantId,
+            String requesterId,
+            String intent,
+            String policySnapshot,
+            String idempotencyKey,
+            String catalog,
+            String schema,
+            String sql,
+            String exportFormat,
+            String originalSql) {
+        this(tenantId, requesterId, intent, policySnapshot, idempotencyKey, catalog, schema, sql,
+                exportFormat, originalSql, null, null);
     }
 
     public QuerySubmission(

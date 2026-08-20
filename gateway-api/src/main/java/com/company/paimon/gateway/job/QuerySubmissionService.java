@@ -111,9 +111,10 @@ public final class QuerySubmissionService {
         Objects.requireNonNull(submission, "submission");
         Instant now = clock.instant();
         QueryJob analyzing = new QueryJob(
-                UUID.randomUUID(), 0, ANALYZING, submission.intent(), submission.requesterId(), submission.tenantId(),
+                submission.queryId() == null ? UUID.randomUUID() : submission.queryId(),
+                0, ANALYZING, submission.intent(), submission.requesterId(), submission.tenantId(),
                 submission.policySnapshot(), submission.catalog(), submission.schema(), submission.sql(), null, now, now,
-                submission.exportFormat());
+                submission.exportFormat(), submission.maxRowsOverride());
         QueryAuditService.SqlFingerprint fingerprint = QueryAuditService.fingerprint(submission.originalSql());
         QueryJobStore.SubmissionClaim claim = store.claimSubmission(
                 analyzing,
@@ -211,7 +212,7 @@ public final class QuerySubmissionService {
                 runtimeDescriptorSettings.metalake(),
                 job.exportFormat(),
                 resultPaths.resultPath(job.tenantId(), job.queryId(), job.attempt()),
-                runtimeDescriptorSettings.maxRows(),
+                job.maxRowsOverride() == null ? runtimeDescriptorSettings.maxRows() : job.maxRowsOverride(),
                 runtimeDescriptorSettings.callbackUrl(),
                 jobTokens.issue(job));
     }

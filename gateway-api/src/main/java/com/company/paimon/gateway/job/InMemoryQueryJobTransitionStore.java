@@ -229,6 +229,7 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
             String schema,
             String sql,
             String exportFormat,
+            Integer maxRowsOverride,
             String originalSqlSha256) {
 
         private static SubmissionIdentity from(QueryJob job, String originalSqlSha256) {
@@ -240,6 +241,7 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
                     job.schema(),
                     job.sql(),
                     job.exportFormat(),
+                    job.maxRowsOverride(),
                     Objects.requireNonNull(originalSqlSha256, "originalSqlSha256"));
         }
     }

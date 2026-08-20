@@ -18,7 +18,8 @@ public record QueryJob(
         String crName,
         Instant createdAt,
         Instant updatedAt,
-        String exportFormat) {
+        String exportFormat,
+        Integer maxRowsOverride) {
 
     public QueryJob {
         Objects.requireNonNull(queryId, "queryId");
@@ -36,6 +37,28 @@ public record QueryJob(
         Objects.requireNonNull(createdAt, "createdAt");
         Objects.requireNonNull(updatedAt, "updatedAt");
         exportFormat = normalizeExportFormat(exportFormat);
+        if (maxRowsOverride != null && maxRowsOverride < 1) {
+            throw new IllegalArgumentException("maxRowsOverride must be positive");
+        }
+    }
+
+    public QueryJob(
+            UUID queryId,
+            int attempt,
+            QueryStatus status,
+            String intent,
+            String requesterId,
+            String tenantId,
+            String policySnapshot,
+            String catalog,
+            String schema,
+            String sql,
+            String crName,
+            Instant createdAt,
+            Instant updatedAt,
+            String exportFormat) {
+        this(queryId, attempt, status, intent, requesterId, tenantId, policySnapshot, catalog, schema, sql,
+                crName, createdAt, updatedAt, exportFormat, null);
     }
 
     public QueryJob(
@@ -61,7 +84,8 @@ public record QueryJob(
                 crName,
                 createdAt,
                 updatedAt,
-                exportFormat);
+                exportFormat,
+                maxRowsOverride);
     }
 
     private static void requireText(String value, String name) {

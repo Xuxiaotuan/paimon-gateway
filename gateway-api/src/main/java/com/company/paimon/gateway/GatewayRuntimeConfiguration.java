@@ -3,7 +3,9 @@ package com.company.paimon.gateway;
 import com.company.paimon.gateway.audit.QueryAuditService;
 import com.company.paimon.gateway.flink.Fabric8FlinkJobGateway;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
-import com.company.paimon.gateway.job.InMemoryQueryJobTransitionStore;
+import com.company.paimon.gateway.job.JdbcQueryJobStore;
+import com.company.paimon.gateway.job.QueryDispatchRecovery;
+import com.company.paimon.gateway.job.QueryJobStore;
 import com.company.paimon.gateway.job.JobTokenService;
 import com.company.paimon.gateway.job.QuerySubmissionService;
 import com.company.paimon.gateway.job.QueryCleanupService;
@@ -21,12 +23,15 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
 
 @Configuration
+@EnableScheduling
 public class GatewayRuntimeConfiguration {
 
     @Bean
@@ -52,8 +57,8 @@ public class GatewayRuntimeConfiguration {
     }
 
     @Bean
-    InMemoryQueryJobTransitionStore queryJobTransitionStore() {
-        return new InMemoryQueryJobTransitionStore();
+    QueryJobStore queryJobStore(JdbcTemplate jdbc, PlatformTransactionManager transactionManager) {
+        return new JdbcQueryJobStore(jdbc, transactionManager);
     }
 
     @Bean
@@ -90,7 +95,7 @@ public class GatewayRuntimeConfiguration {
 
     @Bean
     QuerySubmissionService querySubmissionService(
-            InMemoryQueryJobTransitionStore store,
+            QueryJobStore store,
             FlinkJobGateway flink,
             ResultPathFactory resultPaths,
             JobTokenService jobTokens,
@@ -100,6 +105,13 @@ public class GatewayRuntimeConfiguration {
             QueryAuditService audit) {
         return new QuerySubmissionService(
                 store, flink, resultPaths, jobTokens, clock, descriptorSettings, resultAccess, audit);
+    }
+
+    @Bean
+    QueryDispatchRecovery queryDispatchRecovery(
+            QuerySubmissionService submissions,
+            @Value("${query-dispatch.recovery-batch-size:100}") int batchSize) {
+        return new QueryDispatchRecovery(submissions, batchSize);
     }
 
     @Bean

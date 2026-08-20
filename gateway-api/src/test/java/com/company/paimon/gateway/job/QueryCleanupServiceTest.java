@@ -68,8 +68,8 @@ class QueryCleanupServiceTest {
         ResultPathFactory paths = new ResultPathFactory(resultRoot.toUri());
         QueryResultRepository repository = new QueryResultRepository() {
             @Override
-            public boolean save(ResultRecord result) {
-                return true;
+            public ResultRecord save(ResultRecord result) {
+                return result;
             }
 
             @Override
@@ -97,8 +97,8 @@ class QueryCleanupServiceTest {
     private static ResultAccessService access(ResultPathFactory paths, List<String> operations) {
         QueryResultRepository repository = new QueryResultRepository() {
             @Override
-            public boolean save(ResultRecord result) {
-                return true;
+            public ResultRecord save(ResultRecord result) {
+                return result;
             }
 
             @Override

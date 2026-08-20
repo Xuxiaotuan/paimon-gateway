@@ -28,7 +28,10 @@ public final class RunnerCallbackController {
         } catch (SecurityException exception) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         } catch (InvalidQueryJobTransitionException exception) {
-            return ResponseEntity.ok(Map.of("applied", false));
+            if (exception.isPermanentTerminalRegression()) {
+                return ResponseEntity.ok(Map.of("applied", false));
+            }
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("applied", false));
         }
     }
 }

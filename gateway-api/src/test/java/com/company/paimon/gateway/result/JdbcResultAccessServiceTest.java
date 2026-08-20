@@ -17,6 +17,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.time.ZoneId;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -95,6 +96,21 @@ class JdbcResultAccessServiceTest {
     }
 
     @Test
+    void revocationRejectsReplayOfPreviouslyPublishedResult() throws Exception {
+        QueryJob job = finishedJob();
+        Path output = output(job, "data.csv");
+        Files.createDirectories(output.getParent());
+        Files.writeString(output, "id\n1\n");
+        ResultAccessService access = service();
+        access.recordCompleted(job, output.toUri(), "CSV");
+        access.revoke(job.queryId(), job.attempt());
+
+        assertThatThrownBy(() -> access.recordCompleted(job, output.toUri(), "CSV"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Result access was revoked");
+    }
+
+    @Test
     void completedOutputMustMatchIssuedPrefixAndFormat() throws Exception {
         QueryJob job = finishedJob();
         Path outside = resultRoot.resolve("other/data.csv");
@@ -130,11 +146,42 @@ class JdbcResultAccessServiceTest {
                 job.attempt())).isOne();
     }
 
+    @Test
+    void repeatedPublicationWithAdvancingClockReusesOriginalTimestamps() throws Exception {
+        QueryJob job = finishedJob();
+        Path csv = output(job, "data.csv");
+        Files.createDirectories(csv.getParent());
+        Files.writeString(csv, "id\n1\n");
+        MutableClock clock = new MutableClock(NOW);
+        ResultAccessService access = service(clock);
+
+        ResultAccessService.ResultMetadata first = access.recordCompleted(job, csv.toUri(), "CSV");
+        Instant storedCreatedAt = new JdbcTemplate(dataSource).queryForObject(
+                "SELECT created_at FROM query_result WHERE query_id = ? AND attempt = ?",
+                java.sql.Timestamp.class,
+                job.queryId(),
+                job.attempt()).toInstant();
+        clock.advance(Duration.ofMinutes(2));
+
+        ResultAccessService.ResultMetadata replay = access.recordCompleted(job, csv.toUri(), "CSV");
+
+        assertThat(replay).isEqualTo(first);
+        assertThat(new JdbcTemplate(dataSource).queryForObject(
+                "SELECT created_at FROM query_result WHERE query_id = ? AND attempt = ?",
+                java.sql.Timestamp.class,
+                job.queryId(),
+                job.attempt()).toInstant()).isEqualTo(storedCreatedAt);
+    }
+
     private ResultAccessService service() {
+        return service(Clock.fixed(NOW, ZoneOffset.UTC));
+    }
+
+    private ResultAccessService service(Clock clock) {
         return new ResultAccessService(
                 paths,
                 new JdbcQueryResultRepository(new JdbcTemplate(dataSource)),
-                Clock.fixed(NOW, ZoneOffset.UTC),
+                clock,
                 Duration.ofMinutes(5),
                 "test-signing-secret",
                 URI.create("http://gateway.test/api/query-results/download"));
@@ -148,5 +195,32 @@ class JdbcResultAccessServiceTest {
         return new QueryJob(
                 UUID.randomUUID(), 0, QueryStatus.FINISHED, "EXPORT", "owner-a", "tenant-a", "{}",
                 "sales", "reporting", "SELECT id FROM orders", null, NOW, NOW, "CSV");
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant now;
+
+        private MutableClock(Instant now) {
+            this.now = now;
+        }
+
+        private void advance(Duration duration) {
+            now = now.plus(duration);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return now;
+        }
     }
 }

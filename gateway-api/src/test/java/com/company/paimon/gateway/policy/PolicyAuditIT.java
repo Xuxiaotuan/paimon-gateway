@@ -3,9 +3,9 @@ package com.company.paimon.gateway.policy;
 import com.company.paimon.gateway.GatewayApplication;
 import com.company.paimon.gateway.audit.QueryAuditService;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
-import com.company.paimon.gateway.job.InMemoryQueryJobTransitionStore;
 import com.company.paimon.gateway.job.QueryCallback;
 import com.company.paimon.gateway.job.QueryJob;
+import com.company.paimon.gateway.job.QueryJobStore;
 import com.company.paimon.gateway.job.QueryStatus;
 import com.company.paimon.gateway.job.QuerySubmissionService;
 import com.company.paimon.gateway.job.TrustedRequestContext;
@@ -83,7 +83,7 @@ class PolicyAuditIT {
     private MutableTrustedRequestContextResolver contexts;
 
     @Autowired
-    private InMemoryQueryJobTransitionStore jobs;
+    private QueryJobStore jobs;
 
     @Autowired
     private QuerySubmissionService submissions;
@@ -104,6 +104,12 @@ class PolicyAuditIT {
 
     @BeforeEach
     void clearDatabase() {
+        jdbc.update("DELETE FROM query_result_revocation");
+        jdbc.update("DELETE FROM query_result");
+        jdbc.update("DELETE FROM query_dispatch_outbox");
+        jdbc.update("DELETE FROM query_submission_claim");
+        jdbc.update("DELETE FROM query_job_transition_event");
+        jdbc.update("DELETE FROM query_job");
         jdbc.update("DELETE FROM query_audit_event");
         jdbc.update("DELETE FROM table_policy_version");
         contexts.set(new TrustedRequestContext("tenant-a", "owner-a"));
@@ -146,7 +152,7 @@ class PolicyAuditIT {
     }
 
     @Test
-    void v4ScopesCallbackAuditUniquenessToQueryAttemptAndEvent() {
+    void v5RequiresCompleteCallbackIdentityAndScopesUniquenessToItsTuple() {
         UUID eventId = UUID.randomUUID();
         UUID firstQuery = UUID.randomUUID();
         UUID secondQuery = UUID.randomUUID();
@@ -168,6 +174,26 @@ class PolicyAuditIT {
                                 """,
                         "tenant-a", "owner-a", UUID.randomUUID(), UUID.randomUUID(),
                         "0".repeat(64), "SELECT ?", "RUNNING:ACCEPTED",
+                        Instant.parse("2026-08-20T01:00:00Z")))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update("""
+                                INSERT INTO query_audit_event (
+                                    tenant_id, requester_id, event_type, query_id, attempt, callback_event_id,
+                                    sql_sha256, sql_summary, detail, created_at)
+                                VALUES (?, ?, 'QUERY_CALLBACK', NULL, NULL, ?, ?, ?, ?, ?)
+                                """,
+                        "tenant-a", "owner-a", UUID.randomUUID(),
+                        "0".repeat(64), "SELECT ?", "RUNNING:ACCEPTED",
+                        Instant.parse("2026-08-20T01:00:00Z")))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update("""
+                                INSERT INTO query_audit_event (
+                                    tenant_id, requester_id, event_type, query_id, attempt, callback_event_id,
+                                    sql_sha256, sql_summary, detail, created_at)
+                                VALUES (?, ?, 'QUERY_DOWNLOAD', ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                        "tenant-a", "owner-a", UUID.randomUUID(), 0, UUID.randomUUID(),
+                        "0".repeat(64), "SELECT ?", "SUCCESS",
                         Instant.parse("2026-08-20T01:00:00Z")))
                 .isInstanceOf(DataIntegrityViolationException.class);
     }
@@ -777,6 +803,36 @@ class PolicyAuditIT {
                 .doesNotContain("token=")
                 .doesNotContain(grant.getBody().path("downloadUrl").asText())
                 .doesNotContain("north-secret");
+    }
+
+    @Test
+    void outOfOrderFinishedCallbackRemainsRetryableAfterRunningArrives() {
+        policies.put(
+                new TrustedRequestContext("tenant-a", "owner-a"),
+                "sales",
+                "reporting",
+                "orders",
+                0,
+                new TablePolicyService.PolicyDefinition(true, false, false, List.of()));
+        ResponseEntity<JsonNode> submittedResponse = submitQuery("jdbc-out-of-order", Map.of(
+                "intent", "PREVIEW",
+                "catalog", "sales",
+                "schema", "reporting",
+                "sql", "SELECT id FROM orders"));
+        UUID queryId = UUID.fromString(submittedResponse.getBody().path("queryId").asText());
+        QueryJob submitted = jobs.find(queryId, 0);
+        String token = submissions.jobToken(submitted);
+        UUID finishedEvent = UUID.randomUUID();
+
+        assertThat(callback(queryId, finishedEvent, "FINISHED", token, null).getStatusCode())
+                .isEqualTo(HttpStatus.CONFLICT);
+        assertThat(callback(queryId, UUID.randomUUID(), "RUNNING", token, null).getStatusCode())
+                .isEqualTo(HttpStatus.OK);
+        ResponseEntity<JsonNode> retried = callback(queryId, finishedEvent, "FINISHED", token, null);
+
+        assertThat(retried.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(retried.getBody().path("applied").asBoolean()).isTrue();
+        assertThat(jobs.find(queryId, 0).status()).isEqualTo(QueryStatus.FINISHED);
     }
 
     private ResponseEntity<JsonNode> callback(

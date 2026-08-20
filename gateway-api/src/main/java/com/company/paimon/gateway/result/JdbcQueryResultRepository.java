@@ -21,10 +21,10 @@ public final class JdbcQueryResultRepository implements QueryResultRepository {
     }
 
     @Override
-    public boolean save(ResultRecord result) {
+    public ResultRecord save(ResultRecord result) {
         Objects.requireNonNull(result, "result");
         try {
-            return jdbc.update("""
+            int inserted = jdbc.update("""
                             INSERT INTO query_result (
                                 query_id, attempt, tenant_id, requester_id, format, result_uri,
                                 size_bytes, checksum_sha256, expires_at, created_at)
@@ -35,11 +35,18 @@ public final class JdbcQueryResultRepository implements QueryResultRepository {
                             """,
                     result.queryId(), result.attempt(), result.tenantId(), result.requesterId(), result.format(),
                     result.resultUri().toString(), result.size(), result.checksum(), timestamp(result.expiresAt()),
-                    timestamp(result.createdAt()), result.queryId(), result.attempt()) == 1;
+                    timestamp(result.createdAt()), result.queryId(), result.attempt());
+            if (inserted != 1) {
+                throw new IllegalStateException("Result access was revoked");
+            }
+            return result;
         } catch (DuplicateKeyException duplicate) {
+            if (isRevoked(result.queryId(), result.attempt())) {
+                throw new IllegalStateException("Result access was revoked", duplicate);
+            }
             Optional<ResultRecord> stored = findStored(result.queryId(), result.attempt());
-            if (stored.filter(result::equals).isPresent()) {
-                return true;
+            if (stored.filter(existing -> samePublication(existing, result)).isPresent()) {
+                return stored.get();
             }
             throw new IllegalStateException("Conflicting result publication", duplicate);
         }
@@ -71,6 +78,13 @@ public final class JdbcQueryResultRepository implements QueryResultRepository {
                 (resultSet, rowNumber) -> record(resultSet), queryId, attempt).stream().findFirst();
     }
 
+    private boolean isRevoked(UUID queryId, int attempt) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1 FROM query_result_revocation WHERE query_id = ? AND attempt = ?)
+                """, Boolean.class, queryId, attempt));
+    }
+
     @Override
     public void revoke(UUID queryId, int attempt, Instant revokedAt) {
         Objects.requireNonNull(queryId, "queryId");
@@ -99,5 +113,16 @@ public final class JdbcQueryResultRepository implements QueryResultRepository {
 
     private static Timestamp timestamp(Instant instant) {
         return Timestamp.from(instant);
+    }
+
+    private static boolean samePublication(ResultRecord first, ResultRecord second) {
+        return first.queryId().equals(second.queryId())
+                && first.attempt() == second.attempt()
+                && first.tenantId().equals(second.tenantId())
+                && first.requesterId().equals(second.requesterId())
+                && first.format().equals(second.format())
+                && first.resultUri().equals(second.resultUri())
+                && first.size() == second.size()
+                && first.checksum().equals(second.checksum());
     }
 }

@@ -111,6 +111,28 @@ class QueryControllerMvcTest {
     }
 
     @Test
+    void outOfOrderCallbackReturnsConflictAndCanBeRetriedAfterMissingEvent() throws Exception {
+        String queryId = queryId(submit(
+                "request-key-out-of-order",
+                "{\"intent\":\"PREVIEW\",\"catalog\":\"sales\",\"schema\":\"reporting\","
+                        + "\"sql\":\"SELECT order_id FROM orders LIMIT 10\"}").andReturn());
+        String token = flink.submissions.get(0).jobToken();
+        UUID finishedEvent = UUID.randomUUID();
+
+        postCallback(queryId, finishedEvent, "FINISHED", token)
+                .andExpect(status().isConflict());
+        postCallback(queryId, UUID.randomUUID(), "RUNNING", token)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.applied").value(true));
+        postCallback(queryId, finishedEvent, "FINISHED", token)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.applied").value(true));
+        postCallback(queryId, UUID.randomUUID(), "RUNNING", token)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.applied").value(false));
+    }
+
+    @Test
     void missingCallbackTokenIsRejected() throws Exception {
         String queryId = queryId(submit("request-key-missing-token", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\",\"catalog\":\"sales\",\"schema\":\"reporting\",\"sql\":\"SELECT order_id FROM orders LIMIT 10\"}").andReturn());
 

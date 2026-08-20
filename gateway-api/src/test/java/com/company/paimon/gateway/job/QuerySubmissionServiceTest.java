@@ -12,6 +12,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.time.ZoneId;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
@@ -347,6 +348,51 @@ class QuerySubmissionServiceTest {
                 submitted.queryId())).isEqualTo(2);
     }
 
+    @Test
+    void duplicateFinishedCallbackWithAdvancingClockReusesPublishedResult() throws Exception {
+        DriverManagerDataSource dataSource = migratedDataSource("callback-production-clock");
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        MutableClock clock = new MutableClock(Instant.parse("2026-08-15T03:00:00Z"));
+        ResultPathFactory callbackPaths = new ResultPathFactory(resultRoot.toUri());
+        ResultAccessService resultAccess = new ResultAccessService(
+                callbackPaths,
+                new JdbcQueryResultRepository(jdbc),
+                clock,
+                java.time.Duration.ofMinutes(5),
+                "result-secret",
+                URI.create("http://gateway.test/api/query-results/download"));
+        QuerySubmissionService callbackService = new QuerySubmissionService(
+                new InMemoryQueryJobTransitionStore(), flink, callbackPaths,
+                new JobTokenService("test-signing-secret"), clock,
+                RuntimeDescriptorSettings.defaults(), resultAccess, new QueryAuditService(jdbc, clock));
+        QueryJob submitted = callbackService.submit(new QuerySubmission(
+                "tenant-a", "requester-a", "EXPORT", "{}", "production-clock", "sales", "reporting",
+                "SELECT order_id FROM orders", "CSV"));
+        callbackService.applyCallback(new QueryCallback(
+                submitted.queryId(), 0, UUID.randomUUID(), RUNNING, callbackService.jobToken(submitted)));
+        Path output = Path.of(URI.create(callbackPaths.resultPath("tenant-a", submitted.queryId(), 0)))
+                .resolve("data.csv");
+        Files.createDirectories(output.getParent());
+        Files.writeString(output, "id\n1\n");
+        QueryCallback finished = new QueryCallback(
+                submitted.queryId(), 0, UUID.randomUUID(), FINISHED, callbackService.jobToken(submitted),
+                output.toUri(), "CSV");
+
+        callbackService.applyCallback(finished);
+        java.sql.Timestamp originalExpiry = jdbc.queryForObject(
+                "SELECT expires_at FROM query_result WHERE query_id = ? AND attempt = 0",
+                java.sql.Timestamp.class,
+                submitted.queryId());
+        clock.advance(java.time.Duration.ofSeconds(30));
+        QueryJobTransitionResult replay = callbackService.applyCallback(finished);
+
+        assertThat(replay.applied()).isFalse();
+        assertThat(jdbc.queryForObject(
+                "SELECT expires_at FROM query_result WHERE query_id = ? AND attempt = 0",
+                java.sql.Timestamp.class,
+                submitted.queryId())).isEqualTo(originalExpiry);
+    }
+
     private static final class RecordingFlinkJobGateway implements FlinkJobGateway {
         private final List<FlinkSubmission> submissions = new ArrayList<>();
 
@@ -497,6 +543,33 @@ class QuerySubmissionServiceTest {
             return target.submit(submission);
         } catch (RuntimeException failure) {
             return failure;
+        }
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant now;
+
+        private MutableClock(Instant now) {
+            this.now = now;
+        }
+
+        private void advance(java.time.Duration duration) {
+            now = now.plus(duration);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return now;
         }
     }
 }

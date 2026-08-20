@@ -7,7 +7,7 @@ import java.util.UUID;
 
 public interface QueryResultRepository {
 
-    boolean save(ResultRecord result);
+    ResultRecord save(ResultRecord result);
 
     Optional<ResultRecord> findCurrent(UUID queryId, int attempt, Instant now);
 

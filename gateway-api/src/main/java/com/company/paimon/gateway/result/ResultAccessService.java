@@ -73,10 +73,7 @@ public final class ResultAccessService {
             ResultRecord record = new ResultRecord(
                     job.queryId(), job.attempt(), job.tenantId(), job.requesterId(), normalizedFormat,
                     output, size, sha256(validatedOutput), now.plus(lifetime), now);
-            if (!results.save(record)) {
-                throw new IllegalStateException("Result access was revoked");
-            }
-            return metadata(record);
+            return metadata(results.save(record));
         } catch (IOException exception) {
             throw new IllegalStateException("Unable to validate export output", exception);
         }

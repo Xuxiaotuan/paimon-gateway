@@ -1,5 +1,7 @@
 package com.company.paimon.gateway.job;
 
+import com.company.paimon.gateway.audit.QueryAuditService;
+
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
@@ -7,7 +9,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.UUID;
 
-public final class InMemoryQueryJobTransitionStore implements QueryJobTransitionStore {
+public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
 
     private final Map<QueryJobIdentity, QueryJob> jobs = new HashMap<>();
     private final Map<QueryJobEventIdentity, QueryJobTransitionResult> events = new HashMap<>();
@@ -21,37 +23,71 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobTransition
     public synchronized SubmissionClaim claimSubmission(
             QueryJob candidate,
             String idempotencyKey,
-            String originalSqlSha256) {
+            QueryAuditService.SqlFingerprint originalSql,
+            SubmissionAudit audit) {
         Objects.requireNonNull(candidate, "candidate");
         Objects.requireNonNull(idempotencyKey, "idempotencyKey");
+        Objects.requireNonNull(originalSql, "originalSql");
+        Objects.requireNonNull(audit, "audit");
         QueryJobIdempotencyIdentity claimIdentity = new QueryJobIdempotencyIdentity(
                 candidate.tenantId(), idempotencyKey);
-        SubmissionIdentity submissionIdentity = SubmissionIdentity.from(candidate, originalSqlSha256);
+        SubmissionIdentity submissionIdentity = SubmissionIdentity.from(candidate, originalSql.sha256());
         ClaimedSubmission existing = idempotencyClaims.get(claimIdentity);
         if (existing != null) {
             if (!existing.submissionIdentity().equals(submissionIdentity)) {
                 throw new QuerySubmissionConflictException(
                         "Idempotency key is already bound to a different query submission");
             }
-            return new SubmissionClaim(jobs.get(existing.jobIdentity()), false);
+            QueryJob claimed = jobs.get(existing.jobIdentity());
+            audit.record(claimed, originalSql);
+            return new SubmissionClaim(claimed, false);
         }
+        QueryJob submitted = candidate.withStatus(QueryStatus.SUBMITTED, candidate.updatedAt());
         QueryJobIdentity jobIdentity = QueryJobIdentity.from(candidate);
-        save(candidate);
+        save(submitted);
         idempotencyClaims.put(claimIdentity, new ClaimedSubmission(jobIdentity, submissionIdentity));
         dispatchedJobs.put(jobIdentity, false);
-        return new SubmissionClaim(candidate, true);
+        audit.record(submitted, originalSql);
+        return new SubmissionClaim(submitted, true);
     }
 
-    public synchronized boolean isDispatched(QueryJob job) {
-        return Boolean.TRUE.equals(dispatchedJobs.get(QueryJobIdentity.from(job)));
+    @Override
+    public synchronized java.util.List<QueryJob> pendingDispatches(Instant now, int limit) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        return dispatchedJobs.entrySet().stream()
+                .filter(entry -> !entry.getValue())
+                .limit(limit)
+                .map(entry -> jobs.get(entry.getKey()))
+                .toList();
     }
 
-    public synchronized void markDispatched(QueryJob job) {
+    @Override
+    public synchronized boolean claimDispatch(QueryJob job, Instant now, Instant leaseUntil) {
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        if (!dispatchedJobs.containsKey(identity) || Boolean.TRUE.equals(dispatchedJobs.get(identity))) {
+            return false;
+        }
+        dispatchedJobs.put(identity, true);
+        return true;
+    }
+
+    @Override
+    public synchronized void markDispatched(QueryJob job, Instant dispatchedAt) {
         QueryJobIdentity identity = QueryJobIdentity.from(job);
         if (!dispatchedJobs.containsKey(identity)) {
             throw new IllegalStateException("Query submission has not been claimed");
         }
         dispatchedJobs.put(identity, true);
+    }
+
+    @Override
+    public synchronized void releaseDispatch(QueryJob job, Instant updatedAt) {
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        if (dispatchedJobs.containsKey(identity)) {
+            dispatchedJobs.put(identity, false);
+        }
     }
 
     public synchronized QueryJob find(UUID queryId, int attempt) {
@@ -80,7 +116,8 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobTransition
         QueryJobIdentity jobIdentity = QueryJobIdentity.from(transition);
         QueryJob job = find(transition.queryId(), transition.attempt());
         if (job.status() != transition.fromStatus()) {
-            throw new InvalidQueryJobTransitionException("Query job status does not match transition source");
+            throw new InvalidQueryJobTransitionException(
+                    "Query job status does not match transition source", job.status());
         }
 
         QueryJob updatedJob = job.withStatus(
@@ -109,12 +146,6 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobTransition
     }
 
     private record QueryJobIdempotencyIdentity(String tenantId, String idempotencyKey) {
-    }
-
-    public record SubmissionClaim(QueryJob job, boolean created) {
-        public SubmissionClaim {
-            Objects.requireNonNull(job, "job");
-        }
     }
 
     private record ClaimedSubmission(QueryJobIdentity jobIdentity, SubmissionIdentity submissionIdentity) {

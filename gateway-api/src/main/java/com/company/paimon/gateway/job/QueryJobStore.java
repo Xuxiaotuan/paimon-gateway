@@ -1,0 +1,38 @@
+package com.company.paimon.gateway.job;
+
+import com.company.paimon.gateway.audit.QueryAuditService;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+public interface QueryJobStore extends QueryJobTransitionStore {
+
+    SubmissionClaim claimSubmission(
+            QueryJob candidate,
+            String idempotencyKey,
+            QueryAuditService.SqlFingerprint originalSql,
+            SubmissionAudit audit);
+
+    QueryJob find(UUID queryId, int attempt);
+
+    List<QueryJob> pendingDispatches(Instant now, int limit);
+
+    boolean claimDispatch(QueryJob job, Instant now, Instant leaseUntil);
+
+    void markDispatched(QueryJob job, Instant dispatchedAt);
+
+    void releaseDispatch(QueryJob job, Instant updatedAt);
+
+    record SubmissionClaim(QueryJob job, boolean created) {
+        public SubmissionClaim {
+            Objects.requireNonNull(job, "job");
+        }
+    }
+
+    @FunctionalInterface
+    interface SubmissionAudit {
+        void record(QueryJob job, QueryAuditService.SqlFingerprint originalSql);
+    }
+}

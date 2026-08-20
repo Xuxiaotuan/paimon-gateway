@@ -6,16 +6,19 @@ import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.result.ResultAccessService;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
 import static com.company.paimon.gateway.job.QueryStatus.ANALYZING;
-import static com.company.paimon.gateway.job.QueryStatus.SUBMITTED;
 
 public final class QuerySubmissionService {
 
-    private final InMemoryQueryJobTransitionStore store;
+    private static final Duration DISPATCH_LEASE = Duration.ofSeconds(30);
+
+    private final QueryJobStore store;
     private final QueryJobTransitionService transitions;
     private final FlinkJobGateway flinkJobGateway;
     private final ResultPathFactory resultPaths;
@@ -27,7 +30,7 @@ public final class QuerySubmissionService {
     private final CallbackAudit callbackAudit;
 
     public QuerySubmissionService(
-            InMemoryQueryJobTransitionStore store,
+            QueryJobStore store,
             FlinkJobGateway flinkJobGateway,
             ResultPathFactory resultPaths,
             JobTokenService jobTokens,
@@ -36,7 +39,7 @@ public final class QuerySubmissionService {
     }
 
     public QuerySubmissionService(
-            InMemoryQueryJobTransitionStore store,
+            QueryJobStore store,
             FlinkJobGateway flinkJobGateway,
             ResultPathFactory resultPaths,
             JobTokenService jobTokens,
@@ -57,7 +60,7 @@ public final class QuerySubmissionService {
     }
 
     public QuerySubmissionService(
-            InMemoryQueryJobTransitionStore store,
+            QueryJobStore store,
             FlinkJobGateway flinkJobGateway,
             ResultPathFactory resultPaths,
             JobTokenService jobTokens,
@@ -79,7 +82,7 @@ public final class QuerySubmissionService {
     }
 
     public QuerySubmissionService(
-            InMemoryQueryJobTransitionStore store,
+            QueryJobStore store,
             FlinkJobGateway flinkJobGateway,
             ResultPathFactory resultPaths,
             JobTokenService jobTokens,
@@ -100,7 +103,7 @@ public final class QuerySubmissionService {
         this.callbackAudit = requiredAudit::recordCallback;
     }
 
-    public synchronized QueryJob submit(QuerySubmission submission) {
+    public QueryJob submit(QuerySubmission submission) {
         Objects.requireNonNull(submission, "submission");
         Instant now = clock.instant();
         QueryJob analyzing = new QueryJob(
@@ -108,24 +111,29 @@ public final class QuerySubmissionService {
                 submission.policySnapshot(), submission.catalog(), submission.schema(), submission.sql(), null, now, now,
                 submission.exportFormat());
         QueryAuditService.SqlFingerprint fingerprint = QueryAuditService.fingerprint(submission.originalSql());
-        InMemoryQueryJobTransitionStore.SubmissionClaim claim = store.claimSubmission(
+        QueryJobStore.SubmissionClaim claim = store.claimSubmission(
                 analyzing,
                 submission.idempotencyKey(),
-                fingerprint.sha256());
-        QueryJob submitted = claim.created()
-                ? transitions.transition(new QueryJobTransition(
-                        analyzing.queryId(), analyzing.attempt(), UUID.randomUUID(), ANALYZING, SUBMITTED)).job()
-                : claim.job();
-
-        submissionAudit.record(submitted, fingerprint);
-        if (!store.isDispatched(submitted)) {
-            flinkJobGateway.submit(
-                    submitted,
-                    resultPaths.resultPath(submitted.tenantId(), submitted.queryId(), submitted.attempt()),
-                    jobTokens.issue(submitted));
-            store.markDispatched(submitted);
-        }
+                fingerprint,
+                submissionAudit::record);
+        QueryJob submitted = claim.job();
+        dispatch(submitted);
         return submitted;
+    }
+
+    public int recoverPendingDispatches(int limit) {
+        List<QueryJob> pending = store.pendingDispatches(clock.instant(), limit);
+        int dispatched = 0;
+        for (QueryJob job : pending) {
+            try {
+                if (dispatch(job)) {
+                    dispatched++;
+                }
+            } catch (RuntimeException ignored) {
+                // The durable PENDING row remains available for the next bounded recovery pass.
+            }
+        }
+        return dispatched;
     }
 
     public QueryJobTransitionResult applyCallback(QueryCallback callback) {
@@ -178,6 +186,24 @@ public final class QuerySubmissionService {
                 runtimeDescriptorSettings.maxRows(),
                 runtimeDescriptorSettings.callbackUrl(),
                 jobTokens.issue(job));
+    }
+
+    private boolean dispatch(QueryJob job) {
+        Instant now = clock.instant();
+        if (!store.claimDispatch(job, now, now.plus(DISPATCH_LEASE))) {
+            return false;
+        }
+        try {
+            flinkJobGateway.submit(
+                    job,
+                    resultPaths.resultPath(job.tenantId(), job.queryId(), job.attempt()),
+                    jobTokens.issue(job));
+            store.markDispatched(job, clock.instant());
+            return true;
+        } catch (RuntimeException failure) {
+            store.releaseDispatch(job, clock.instant());
+            throw failure;
+        }
     }
 
     @FunctionalInterface

@@ -1,0 +1,384 @@
+package com.company.paimon.gateway.job;
+
+import com.company.paimon.gateway.audit.QueryAuditService;
+import com.company.paimon.gateway.flink.FlinkJobGateway;
+import com.company.paimon.gateway.result.JdbcQueryResultRepository;
+import com.company.paimon.gateway.result.ResultAccessService;
+import com.company.paimon.gateway.result.ResultPathFactory;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+
+import java.net.URI;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class JdbcQueryJobStoreTest {
+
+    @TempDir
+    Path resultRoot;
+
+    @Test
+    void v5AddsDurableSubmissionAndDispatchStorage() {
+        JdbcTemplate jdbc = migratedJdbc("v5-schema");
+
+        assertThat(tableNames(jdbc)).contains("QUERY_SUBMISSION_CLAIM", "QUERY_DISPATCH_OUTBOX");
+        assertThat(columnNames(jdbc, "QUERY_JOB"))
+                .contains("CATALOG", "SCHEMA_NAME", "APPROVED_SQL", "EXPORT_FORMAT");
+        assertThat(columnNames(jdbc, "QUERY_SUBMISSION_CLAIM"))
+                .contains("TENANT_ID", "IDEMPOTENCY_KEY", "ORIGINAL_SQL_SHA256", "SUBMISSION_FINGERPRINT_SHA256");
+        assertThat(columnNames(jdbc, "QUERY_DISPATCH_OUTBOX"))
+                .contains("QUERY_ID", "ATTEMPT", "DISPATCH_STATE", "LEASE_UNTIL");
+    }
+
+    @Test
+    void failedDispatchIsRecoveredAfterRestartFromDurablePendingClaim() {
+        TestDatabase database = migratedDatabase("restart-recovery");
+        Clock clock = fixedClock();
+        FailOnceGateway firstGateway = new FailOnceGateway();
+        QuerySubmission request = submission("restart-key", "SELECT id FROM orders", "SELECT 'browser-secret'");
+        QuerySubmissionService first = service(database, firstGateway, clock);
+
+        assertThatThrownBy(() -> first.submit(request))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("dispatch unavailable");
+
+        assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM query_job", Integer.class)).isOne();
+        assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM query_submission_claim", Integer.class)).isOne();
+        assertThat(database.jdbc().queryForObject(
+                "SELECT COUNT(*) FROM query_audit_event WHERE event_type = 'QUERY_SUBMITTED'", Integer.class)).isOne();
+        assertThat(database.jdbc().queryForObject(
+                "SELECT dispatch_state FROM query_dispatch_outbox", String.class)).isEqualTo("PENDING");
+        assertThat(database.jdbc().queryForObject("SELECT approved_sql FROM query_job", String.class))
+                .isEqualTo("SELECT id FROM orders")
+                .doesNotContain("browser-secret");
+
+        RecordingGateway restartedGateway = new RecordingGateway();
+        QuerySubmissionService restarted = service(database, restartedGateway, clock);
+
+        new QueryDispatchRecovery(restarted, 10).recoverAtStartup();
+        assertThat(restartedGateway.jobs).hasSize(1);
+        assertThat(database.jdbc().queryForObject(
+                "SELECT dispatch_state FROM query_dispatch_outbox", String.class)).isEqualTo("DISPATCHED");
+        assertThat(restarted.submit(request).queryId()).isEqualTo(restartedGateway.jobs.get(0).queryId());
+        assertThat(restartedGateway.jobs).hasSize(1);
+        String durableState = database.jdbc().queryForList("SELECT * FROM query_job").toString()
+                + database.jdbc().queryForList("SELECT * FROM query_submission_claim")
+                + database.jdbc().queryForList("SELECT * FROM query_dispatch_outbox");
+        assertThat(durableState)
+                .doesNotContain("browser-secret")
+                .doesNotContain(restartedGateway.jobTokens.get(0));
+    }
+
+    @Test
+    void changedImmutableSubmissionConflictsWithDurableTenantClaim() {
+        TestDatabase database = migratedDatabase("durable-conflict");
+        QuerySubmissionService service = service(database, new RecordingGateway(), fixedClock());
+        service.submit(submission("same-key", "SELECT id FROM orders", "SELECT 1"));
+
+        assertThatThrownBy(() -> service.submit(
+                submission("same-key", "SELECT amount FROM orders", "SELECT 2")))
+                .isInstanceOf(QuerySubmissionConflictException.class);
+    }
+
+    @Test
+    void submissionAuditFailureRollsBackJobClaimAndOutboxTogether() {
+        TestDatabase database = migratedDatabase("atomic-submission");
+        Clock clock = fixedClock();
+        FailOnceSubmittedAudit audit = new FailOnceSubmittedAudit(database.jdbc(), clock);
+        QuerySubmissionService service = service(database, new RecordingGateway(), clock, audit);
+        QuerySubmission request = submission("atomic-key", "SELECT id FROM orders", "SELECT 9");
+
+        assertThatThrownBy(() -> service.submit(request))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("audit unavailable");
+
+        assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM query_job", Integer.class)).isZero();
+        assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM query_submission_claim", Integer.class))
+                .isZero();
+        assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM query_dispatch_outbox", Integer.class))
+                .isZero();
+        assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM query_audit_event", Integer.class)).isZero();
+
+        assertThat(service.submit(request).status()).isEqualTo(QueryStatus.SUBMITTED);
+    }
+
+    @Test
+    void concurrentExactRetriesAcrossServiceInstancesDispatchOnce() throws Exception {
+        TestDatabase database = migratedDatabase("concurrent-dispatch");
+        Clock clock = fixedClock();
+        BarrierGateway gateway = new BarrierGateway();
+        QuerySubmissionService firstService = service(database, gateway, clock);
+        QuerySubmissionService secondService = service(database, gateway, clock);
+        QuerySubmission request = submission("concurrent-key", "SELECT id FROM orders", "SELECT 10");
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<QueryJob> first = executor.submit(() -> firstService.submit(request));
+            assertThat(gateway.entered.await(5, TimeUnit.SECONDS)).isTrue();
+            Future<QueryJob> second = executor.submit(() -> secondService.submit(request));
+            QueryJob secondJob = second.get(5, TimeUnit.SECONDS);
+            gateway.release.countDown();
+            QueryJob firstJob = first.get(5, TimeUnit.SECONDS);
+
+            assertThat(firstJob.queryId()).isEqualTo(secondJob.queryId());
+            assertThat(gateway.jobs).hasSize(1);
+        } finally {
+            gateway.release.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void recoveryPassIsBounded() {
+        TestDatabase database = migratedDatabase("bounded-recovery");
+        Clock clock = fixedClock();
+        for (int index = 0; index < 3; index++) {
+            QuerySubmissionService failing = service(database, new FailOnceGateway(), clock);
+            int current = index;
+            assertThatThrownBy(() -> failing.submit(submission(
+                    "bounded-" + current, "SELECT " + current, "SELECT " + current)))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+        RecordingGateway recoveryGateway = new RecordingGateway();
+        QuerySubmissionService recovery = service(database, recoveryGateway, clock);
+
+        assertThat(recovery.recoverPendingDispatches(2)).isEqualTo(2);
+        assertThat(recoveryGateway.jobs).hasSize(2);
+        assertThat(database.jdbc().queryForObject("""
+                SELECT COUNT(*) FROM query_dispatch_outbox WHERE dispatch_state = 'PENDING'
+                """, Integer.class)).isOne();
+    }
+
+    @Test
+    void staleDispatchLeaseRecoversCrashAfterExternalCreateBeforeMark() {
+        TestDatabase database = migratedDatabase("stale-dispatch-lease");
+        Clock clock = fixedClock();
+        RecordingGateway initialGateway = new RecordingGateway();
+        QuerySubmissionService initial = service(database, initialGateway, clock);
+        QueryJob job = initial.submit(submission("stale-lease", "SELECT id FROM orders", "SELECT 11"));
+        database.jdbc().update("""
+                        UPDATE query_dispatch_outbox
+                        SET dispatch_state = 'DISPATCHING', dispatched_at = NULL, lease_until = ?
+                        WHERE query_id = ? AND attempt = ?
+                        """,
+                java.sql.Timestamp.from(clock.instant().minusSeconds(1)), job.queryId(), job.attempt());
+        RecordingGateway restartedGateway = new RecordingGateway();
+
+        assertThat(service(database, restartedGateway, clock).recoverPendingDispatches(10)).isOne();
+        assertThat(restartedGateway.jobs).singleElement().isEqualTo(job);
+        assertThat(database.jdbc().queryForObject(
+                "SELECT dispatch_state FROM query_dispatch_outbox", String.class)).isEqualTo("DISPATCHED");
+    }
+
+    @Test
+    void transitionsAndDuplicateEventClaimsSurviveServiceRestart() {
+        TestDatabase database = migratedDatabase("durable-transitions");
+        Clock clock = fixedClock();
+        QuerySubmissionService first = service(database, new RecordingGateway(), clock);
+        QueryJob submitted = first.submit(submission("durable-event", "SELECT id FROM orders", "SELECT 12"));
+        UUID eventId = UUID.randomUUID();
+        QueryCallback running = new QueryCallback(
+                submitted.queryId(), submitted.attempt(), eventId, QueryStatus.RUNNING, first.jobToken(submitted));
+
+        QueryJobTransitionResult applied = service(database, new RecordingGateway(), clock).applyCallback(running);
+        QueryJobTransitionResult duplicate = service(database, new RecordingGateway(), clock).applyCallback(running);
+
+        assertThat(applied.applied()).isTrue();
+        assertThat(duplicate.applied()).isFalse();
+        assertThat(duplicate.job().status()).isEqualTo(QueryStatus.RUNNING);
+        assertThat(database.jdbc().queryForObject("""
+                SELECT COUNT(*) FROM query_job_transition_event
+                WHERE query_id = ? AND attempt = ? AND event_id = ?
+                """, Integer.class, submitted.queryId(), submitted.attempt(), eventId)).isOne();
+    }
+
+    @Test
+    void concurrentChangedRequestsYieldOneDurableClaimAndOneConflict() throws Exception {
+        TestDatabase database = migratedDatabase("concurrent-conflict");
+        Clock clock = fixedClock();
+        QuerySubmissionService firstService = service(database, new RecordingGateway(), clock);
+        QuerySubmissionService secondService = service(database, new RecordingGateway(), clock);
+        QuerySubmission firstRequest = submission("racing-key", "SELECT id FROM orders", "SELECT 13");
+        QuerySubmission changedRequest = submission("racing-key", "SELECT amount FROM orders", "SELECT 14");
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<Object> first = executor.submit(
+                    () -> submitAfterBarrier(firstService, firstRequest, ready, start));
+            Future<Object> changed = executor.submit(
+                    () -> submitAfterBarrier(secondService, changedRequest, ready, start));
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+
+            assertThat(List.of(first.get(5, TimeUnit.SECONDS), changed.get(5, TimeUnit.SECONDS)))
+                    .anySatisfy(value -> assertThat(value).isInstanceOf(QueryJob.class))
+                    .anySatisfy(value -> assertThat(value).isInstanceOf(QuerySubmissionConflictException.class));
+            assertThat(database.jdbc().queryForObject(
+                    "SELECT COUNT(*) FROM query_submission_claim", Integer.class)).isOne();
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static List<String> tableNames(JdbcTemplate jdbc) {
+        return jdbc.queryForList(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'PUBLIC'",
+                String.class);
+    }
+
+    private static List<String> columnNames(JdbcTemplate jdbc, String table) {
+        return jdbc.queryForList(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = 'PUBLIC' AND table_name = ?",
+                String.class,
+                table);
+    }
+
+    private static JdbcTemplate migratedJdbc(String name) {
+        return migratedDatabase(name).jdbc();
+    }
+
+    private static TestDatabase migratedDatabase(String name) {
+        DriverManagerDataSource dataSource = new DriverManagerDataSource(
+                "jdbc:h2:mem:" + name + "-" + UUID.randomUUID() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1",
+                "sa",
+                "");
+        Flyway.configure().dataSource(dataSource).load().migrate();
+        return new TestDatabase(
+                new JdbcTemplate(dataSource),
+                new DataSourceTransactionManager(dataSource));
+    }
+
+    private QuerySubmissionService service(TestDatabase database, FlinkJobGateway gateway, Clock clock) {
+        return service(database, gateway, clock, new QueryAuditService(database.jdbc(), clock));
+    }
+
+    private QuerySubmissionService service(
+            TestDatabase database, FlinkJobGateway gateway, Clock clock, QueryAuditService audit) {
+        ResultPathFactory paths = new ResultPathFactory(resultRoot.toUri());
+        return new QuerySubmissionService(
+                new JdbcQueryJobStore(database.jdbc(), database.transactions()),
+                gateway,
+                paths,
+                new JobTokenService("durable-job-token-secret"),
+                clock,
+                RuntimeDescriptorSettings.defaults(),
+                new ResultAccessService(
+                        paths,
+                        new JdbcQueryResultRepository(database.jdbc()),
+                        clock,
+                        Duration.ofMinutes(5),
+                        "result-signing-secret",
+                        URI.create("http://gateway.test/api/query-results/download")),
+                audit);
+    }
+
+    private static QuerySubmission submission(
+            String idempotencyKey, String approvedSql, String originalSql) {
+        return new QuerySubmission(
+                "tenant-a", "requester-a", "PREVIEW", "{\"version\":7}", idempotencyKey,
+                "sales", "reporting", approvedSql, "CSV", originalSql);
+    }
+
+    private static Clock fixedClock() {
+        return Clock.fixed(Instant.parse("2026-08-20T03:00:00Z"), ZoneOffset.UTC);
+    }
+
+    private static Object submitAfterBarrier(
+            QuerySubmissionService service,
+            QuerySubmission submission,
+            CountDownLatch ready,
+            CountDownLatch start) throws InterruptedException {
+        ready.countDown();
+        if (!start.await(5, TimeUnit.SECONDS)) {
+            return new IllegalStateException("Timed out waiting for concurrent submission");
+        }
+        try {
+            return service.submit(submission);
+        } catch (RuntimeException failure) {
+            return failure;
+        }
+    }
+
+    private record TestDatabase(JdbcTemplate jdbc, DataSourceTransactionManager transactions) {
+    }
+
+    private static class RecordingGateway implements FlinkJobGateway {
+        final List<QueryJob> jobs = Collections.synchronizedList(new ArrayList<>());
+        final List<String> jobTokens = Collections.synchronizedList(new ArrayList<>());
+
+        @Override
+        public void submit(QueryJob job, String resultPath, String jobToken) {
+            jobs.add(job);
+            jobTokens.add(jobToken);
+        }
+
+        @Override
+        public void cancel(QueryJob job) {
+        }
+    }
+
+    private static final class FailOnceGateway extends RecordingGateway {
+        @Override
+        public void submit(QueryJob job, String resultPath, String jobToken) {
+            throw new IllegalStateException("dispatch unavailable");
+        }
+    }
+
+    private static final class BarrierGateway extends RecordingGateway {
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+
+        @Override
+        public void submit(QueryJob job, String resultPath, String jobToken) {
+            entered.countDown();
+            try {
+                if (!release.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Timed out waiting to release dispatch");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Dispatch interrupted", interrupted);
+            }
+            super.submit(job, resultPath, jobToken);
+        }
+    }
+
+    private static final class FailOnceSubmittedAudit extends QueryAuditService {
+        private boolean failing = true;
+
+        private FailOnceSubmittedAudit(JdbcTemplate jdbc, Clock clock) {
+            super(jdbc, clock);
+        }
+
+        @Override
+        public void recordSubmitted(QueryJob job, SqlFingerprint fingerprint) {
+            if (failing) {
+                failing = false;
+                throw new IllegalStateException("audit unavailable");
+            }
+            super.recordSubmitted(job, fingerprint);
+        }
+    }
+}

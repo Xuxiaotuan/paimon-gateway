@@ -3,7 +3,9 @@ package com.company.paimon.gateway.job;
 import com.company.paimon.gateway.audit.QueryAuditService;
 
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
@@ -155,6 +157,34 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
         QueryJob job = jobs.get(new QueryJobIdentity(queryId, attempt));
         if (job == null) {
             throw new NoSuchElementException("Query job not found: " + queryId + "/" + attempt);
+        }
+        return job;
+    }
+
+    @Override
+    public synchronized List<QueryJob> listOwned(String tenantId, String requesterId, int limit) {
+        if (limit <= 0 || limit > 500) {
+            throw new IllegalArgumentException("limit must be between 1 and 500");
+        }
+        return jobs.values().stream()
+                .filter(job -> job.tenantId().equals(tenantId))
+                .filter(job -> job.requesterId().equals(requesterId))
+                .filter(job -> !"RUNTIME_METADATA".equals(job.intent()))
+                .sorted(Comparator.comparing(QueryJob::updatedAt).reversed()
+                        .thenComparing(QueryJob::queryId)
+                        .thenComparingInt(QueryJob::attempt))
+                .limit(limit)
+                .toList();
+    }
+
+    @Override
+    public synchronized QueryJob findOwned(
+            UUID queryId, int attempt, String tenantId, String requesterId) {
+        QueryJob job = find(queryId, attempt);
+        if (!job.tenantId().equals(tenantId)
+                || !job.requesterId().equals(requesterId)
+                || "RUNTIME_METADATA".equals(job.intent())) {
+            throw new NoSuchElementException("Query job was not found");
         }
         return job;
     }

@@ -143,7 +143,7 @@ class QueryLifecycleIT {
     }
 
     @Test
-    void cancellationUsesFabric8DeleteAndRevokesExistingDownload() throws Exception {
+    void terminalCancellationPreservesPublishedResultAndSkipsFabric8Delete() throws Exception {
         Submitted submitted = submitExport("e2e-cancel");
         JsonNode cr = createdApplicationJob();
         String jobToken = argument(cr, "--job-token=");
@@ -159,13 +159,26 @@ class QueryLifecycleIT {
         ResponseEntity<Void> cancellation = rest.postForEntity(
                 "/api/queries/{queryId}/cancel", null, Void.class, submitted.queryId());
 
+        assertThat(cancellation.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        KUBERNETES.verify(0, deleteRequestedFor(urlPathMatching(
+                "/apis/flink.apache.org/v1beta1/namespaces/paimon-gateway/flinkdeployments/query-"
+                        + submitted.queryId() + "-0")));
+        assertThat(output).exists();
+        assertThat(rest.getForEntity(grant.getPath() + "?" + grant.getRawQuery(), String.class).getStatusCode())
+                .isEqualTo(HttpStatus.OK);
+    }
+
+    @Test
+    void nonTerminalCancellationUsesFabric8Delete() {
+        Submitted submitted = submitExport("e2e-nonterminal-cancel");
+
+        ResponseEntity<Void> cancellation = rest.postForEntity(
+                "/api/queries/{queryId}/cancel", null, Void.class, submitted.queryId());
+
         assertThat(cancellation.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
         KUBERNETES.verify(deleteRequestedFor(urlPathMatching(
                 "/apis/flink.apache.org/v1beta1/namespaces/paimon-gateway/flinkdeployments/query-"
                         + submitted.queryId() + "-0")));
-        assertThat(output).doesNotExist();
-        assertThat(rest.getForEntity(grant.getPath() + "?" + grant.getRawQuery(), String.class).getStatusCode())
-                .isEqualTo(HttpStatus.GONE);
     }
 
     private Submitted submitExport(String idempotencyKey) {

@@ -10,6 +10,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -36,7 +37,7 @@ public final class AuthController {
         boolean usernameMatches = matches(request.username(), identity.username());
         boolean passwordMatches = matches(request.password(), identity.password());
         if (!usernameMatches || !passwordMatches) {
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication failed");
         }
         return ResponseEntity.ok(new AccessTokenResponse(tokens.issueBootstrapAccessToken(), "Bearer", 3600));
     }

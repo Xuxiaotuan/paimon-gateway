@@ -40,7 +40,6 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
@@ -117,36 +116,39 @@ class QueryLifecycleControllerMvcTest {
     }
 
     @Test
-    void cancellationRevokesExistingGrantAndCallsFlinkGateway() throws Exception {
+    void terminalCancellationPreservesExistingGrantAndSkipsFlinkGateway() throws Exception {
         CompletedExport export = completeExport("cancel-flow");
         MvcResult grantResult = mvc.perform(get("/api/queries/{queryId}/download", export.queryId())).andReturn();
         URI grant = URI.create(JsonPath.read(grantResult.getResponse().getContentAsString(), "$.downloadUrl"));
 
         mvc.perform(post("/api/queries/{queryId}/cancel", export.queryId()))
-                .andExpect(status().isAccepted());
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("CONFLICT"));
 
-        assertThat(flink.cancelled).containsExactly(export.queryId());
-        assertThat(export.output()).doesNotExist();
-        assertThat(cancelDetail(export.queryId())).isEqualTo("SUCCESS");
+        assertThat(flink.cancelled).isEmpty();
+        assertThat(export.output()).exists();
+        assertThat(cancelDetails(export.queryId())).isEmpty();
         mvc.perform(get(grant.getPath()).queryParam("token", grant.getRawQuery().substring("token=".length())))
-                .andExpect(status().isGone());
+                .andExpect(status().isOk());
     }
 
     @Test
     void cancellationPartialFailureIsAuditedWithoutTokenPathOrSql() throws Exception {
-        CompletedExport export = completeExport("cancel-partial-failure");
+        UUID queryId = submitExport("cancel-partial-failure");
         flink.failCancellation = true;
 
-        assertThatThrownBy(() -> mvc.perform(post("/api/queries/{queryId}/cancel", export.queryId())))
-                .hasRootCauseMessage("Flink CR deletion failed");
+        MvcResult response = mvc.perform(post("/api/queries/{queryId}/cancel", queryId))
+                .andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.code").value("INTERNAL_ERROR"))
+                .andReturn();
 
-        assertThat(cancelDetail(export.queryId())).isEqualTo("PARTIAL_FAILURE");
+        assertThat(response.getResponse().getContentAsString()).doesNotContain("Flink CR deletion failed");
+        assertThat(cancelDetails(queryId)).containsExactly("PARTIAL_FAILURE");
         assertThat(jdbc.queryForList("""
                         SELECT detail FROM query_audit_event
                         WHERE query_id = ? AND event_type = 'QUERY_CANCELLED'
-                        """, export.queryId()).toString())
-                .doesNotContain(export.output().toString(), "token=", "job-secret", "SELECT");
-        assertThat(export.output()).doesNotExist();
+                        """, queryId).toString())
+                .doesNotContain("token=", "job-secret", "SELECT");
     }
 
     @Test
@@ -164,16 +166,7 @@ class QueryLifecycleControllerMvcTest {
     }
 
     private CompletedExport completeExport(String idempotencyKey) throws Exception {
-        MvcResult submit = mvc.perform(post("/api/queries")
-                        .header("Idempotency-Key", idempotencyKey)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"intent":"EXPORT","policySnapshot":"{}","catalog":"sales",
-                                 "schema":"reporting","sql":"SELECT id FROM orders","exportFormat":"CSV"}
-                                """))
-                .andExpect(status().isAccepted())
-                .andReturn();
-        UUID queryId = UUID.fromString(JsonPath.read(submit.getResponse().getContentAsString(), "$.queryId"));
+        UUID queryId = submitExport(idempotencyKey);
         FlinkSubmission submission = flink.submissions.get(0);
         Path output = Path.of(URI.create(submission.resultPath())).resolve("data.csv");
         Files.createDirectories(output.getParent());
@@ -183,6 +176,19 @@ class QueryLifecycleControllerMvcTest {
         return new CompletedExport(queryId, output);
     }
 
+    private UUID submitExport(String idempotencyKey) throws Exception {
+        MvcResult submit = mvc.perform(post("/api/queries")
+                        .header("Idempotency-Key", idempotencyKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"intent":"EXPORT","policySnapshot":"{}","catalog":"sales",
+                                 "schema":"reporting","sql":"SELECT id FROM orders","exportFormat":"CSV"}
+                                """))
+                .andExpect(status().isAccepted())
+                .andReturn();
+        return UUID.fromString(JsonPath.read(submit.getResponse().getContentAsString(), "$.queryId"));
+    }
+
     private int downloadAudits(UUID queryId) {
         return jdbc.queryForObject("""
                 SELECT COUNT(*) FROM query_audit_event
@@ -190,8 +196,8 @@ class QueryLifecycleControllerMvcTest {
                 """, Integer.class, queryId);
     }
 
-    private String cancelDetail(UUID queryId) {
-        return jdbc.queryForObject("""
+    private List<String> cancelDetails(UUID queryId) {
+        return jdbc.queryForList("""
                 SELECT detail FROM query_audit_event
                 WHERE query_id = ? AND event_type = 'QUERY_CANCELLED'
                 """, String.class, queryId);

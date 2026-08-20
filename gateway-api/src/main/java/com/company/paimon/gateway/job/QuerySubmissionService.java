@@ -192,6 +192,17 @@ public final class QuerySubmissionService {
         return job;
     }
 
+    public List<QueryJob> listOwned(TrustedRequestContext context, int limit) {
+        Objects.requireNonNull(context, "context");
+        return store.listOwned(context.tenantId(), context.requesterId(), limit);
+    }
+
+    public QueryJob findOwned(UUID queryId, int attempt, TrustedRequestContext context) {
+        Objects.requireNonNull(context, "context");
+        return store.findOwned(
+                Objects.requireNonNull(queryId, "queryId"), attempt, context.tenantId(), context.requesterId());
+    }
+
     public void cancelDispatch(QueryJob job) {
         store.cancelDispatch(Objects.requireNonNull(job, "job"), clock.instant());
     }

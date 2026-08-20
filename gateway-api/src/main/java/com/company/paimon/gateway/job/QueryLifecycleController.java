@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.UUID;
@@ -26,6 +27,42 @@ public final class QueryLifecycleController {
     public QueryLifecycleController(QueryLifecycleService lifecycle, TrustedRequestContextResolver contexts) {
         this.lifecycle = Objects.requireNonNull(lifecycle, "lifecycle");
         this.contexts = Objects.requireNonNull(contexts, "contexts");
+    }
+
+    @GetMapping
+    public List<QueryLifecycleService.QuerySummary> list(
+            @RequestParam(defaultValue = "100") int limit) {
+        try {
+            return lifecycle.list(context(), limit);
+        } catch (IllegalArgumentException exception) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Query list request is invalid", exception);
+        }
+    }
+
+    @GetMapping("/{queryId}")
+    public QueryLifecycleService.QuerySummary detail(
+            @PathVariable UUID queryId,
+            @RequestParam(defaultValue = "0") int attempt) {
+        try {
+            return lifecycle.detail(queryId, attempt, context());
+        } catch (NoSuchElementException exception) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Query job was not found", exception);
+        } catch (IllegalArgumentException exception) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Query detail request is invalid", exception);
+        }
+    }
+
+    @GetMapping("/{queryId}/status")
+    public QueryLifecycleService.QueryStatusResponse status(
+            @PathVariable UUID queryId,
+            @RequestParam(defaultValue = "0") int attempt) {
+        try {
+            return lifecycle.status(queryId, attempt, context());
+        } catch (NoSuchElementException exception) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Query job was not found", exception);
+        } catch (IllegalArgumentException exception) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Query status request is invalid", exception);
+        }
     }
 
     @GetMapping("/{queryId}/download")
@@ -55,6 +92,8 @@ public final class QueryLifecycleController {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, exception.getMessage(), exception);
         } catch (NoSuchElementException exception) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, exception.getMessage(), exception);
+        } catch (QueryLifecycleService.CancellationConflictException exception) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Query job cannot be cancelled", exception);
         }
     }
 

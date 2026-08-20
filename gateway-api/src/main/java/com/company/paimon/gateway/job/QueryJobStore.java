@@ -17,6 +17,10 @@ public interface QueryJobStore extends QueryJobTransitionStore {
 
     QueryJob find(UUID queryId, int attempt);
 
+    List<QueryJob> listOwned(String tenantId, String requesterId, int limit);
+
+    QueryJob findOwned(UUID queryId, int attempt, String tenantId, String requesterId);
+
     List<QueryJob> pendingDispatches(Instant now, int limit);
 
     List<QueryJob> pendingCancellations(Instant now, int limit);

@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.net.URI;
 import java.nio.file.Path;
@@ -42,12 +43,12 @@ public final class ResultDownloadController {
                             ContentDisposition.attachment().filename(output.getFileName().toString()).build().toString())
                     .body(resource);
         } catch (IllegalStateException exception) {
-            return ResponseEntity.status(HttpStatus.GONE).build();
+            throw new ResponseStatusException(HttpStatus.GONE, "Result is unavailable", exception);
         } catch (SecurityException | IllegalArgumentException exception) {
             HttpStatus status = "Download URL has expired".equals(exception.getMessage())
                     ? HttpStatus.GONE
                     : HttpStatus.UNAUTHORIZED;
-            return ResponseEntity.status(status).build();
+            throw new ResponseStatusException(status, "Result download is unavailable", exception);
         }
     }
 

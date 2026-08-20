@@ -10,6 +10,7 @@ import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -129,6 +130,15 @@ public final class ResultAccessService {
 
     public void revoke(UUID queryId, int attempt) {
         results.revoke(Objects.requireNonNull(queryId, "queryId"), attempt, clock.instant());
+    }
+
+    public boolean isDownloadable(UUID queryId, int attempt) {
+        return results.findCurrent(Objects.requireNonNull(queryId, "queryId"), attempt, clock.instant())
+                .map(ResultRecord::resultUri)
+                .filter(uri -> "file".equals(uri.getScheme()))
+                .map(Path::of)
+                .filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                .isPresent();
     }
 
     public record ValidatedDownload(

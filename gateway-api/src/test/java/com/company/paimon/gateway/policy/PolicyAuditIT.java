@@ -724,7 +724,7 @@ class PolicyAuditIT {
     }
 
     @Test
-    void callbackDownloadAndCancelAuditUseQueryIdentityAndKeepTerminalState() throws Exception {
+    void callbackDownloadAndTerminalCancelConflictUseQueryIdentityAndKeepTerminalState() throws Exception {
         policies.put(
                 new TrustedRequestContext("tenant-a", "owner-a"),
                 "sales",
@@ -769,7 +769,7 @@ class PolicyAuditIT {
         assertThat(transfer.getBody()).isEqualTo("id\n1\n");
         assertThat(rest.postForEntity(
                 "/api/queries/" + queryId + "/cancel", null, Void.class).getStatusCode())
-                .isEqualTo(HttpStatus.ACCEPTED);
+                .isEqualTo(HttpStatus.CONFLICT);
 
         ResponseEntity<JsonNode> regressive = callback(
                 queryId, UUID.randomUUID(), "RUNNING", jobToken, null);
@@ -789,7 +789,7 @@ class PolicyAuditIT {
                 .singleElement().extracting(QueryAuditService.AuditEvent::detail).isEqualTo("SUCCESS");
         assertThat(audit.find(
                 "tenant-a", QueryAuditService.EventType.QUERY_CANCELLED, queryId, 100))
-                .singleElement().extracting(QueryAuditService.AuditEvent::detail).isEqualTo("SUCCESS");
+                .isEmpty();
 
         List<QueryAuditService.AuditEvent> allEvents = audit.find("tenant-a", null, queryId, 100);
         assertThat(allEvents).extracting(QueryAuditService.AuditEvent::sqlSha256).containsOnly(

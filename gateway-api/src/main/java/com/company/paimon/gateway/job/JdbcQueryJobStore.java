@@ -61,6 +61,40 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     }
 
     @Override
+    public List<QueryJob> listOwned(String tenantId, String requesterId, int limit) {
+        requireText(tenantId, "tenantId");
+        requireText(requesterId, "requesterId");
+        if (limit <= 0 || limit > 500) {
+            throw new IllegalArgumentException("limit must be between 1 and 500");
+        }
+        return jdbc.query("""
+                        SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
+                               catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
+                               max_rows_override
+                        FROM query_job
+                        WHERE tenant_id = ? AND requester_id = ? AND intent <> 'RUNTIME_METADATA'
+                        ORDER BY updated_at DESC, query_id, attempt
+                        LIMIT ?
+                        """, this::job, tenantId, requesterId, limit);
+    }
+
+    @Override
+    public QueryJob findOwned(UUID queryId, int attempt, String tenantId, String requesterId) {
+        Objects.requireNonNull(queryId, "queryId");
+        requireText(tenantId, "tenantId");
+        requireText(requesterId, "requesterId");
+        return jdbc.query("""
+                        SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
+                               catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
+                               max_rows_override
+                        FROM query_job
+                        WHERE query_id = ? AND attempt = ? AND tenant_id = ? AND requester_id = ?
+                          AND intent <> 'RUNTIME_METADATA'
+                        """, this::job, queryId, attempt, tenantId, requesterId).stream().findFirst()
+                .orElseThrow(() -> new NoSuchElementException("Query job was not found"));
+    }
+
+    @Override
     public List<QueryJob> pendingDispatches(Instant now, int limit) {
         Objects.requireNonNull(now, "now");
         if (limit <= 0) {

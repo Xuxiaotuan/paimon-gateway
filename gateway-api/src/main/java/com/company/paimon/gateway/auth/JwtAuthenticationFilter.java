@@ -1,5 +1,6 @@
 package com.company.paimon.gateway.auth;
 
+import com.company.paimon.gateway.common.ApiExceptionHandler;
 import com.company.paimon.gateway.job.TrustedRequestContext;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -63,8 +64,7 @@ final class JwtAuthenticationFilter extends OncePerRequestFilter {
         }
     }
 
-    private static void unauthorized(HttpServletResponse response) {
-        response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer");
-        response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+    private static void unauthorized(HttpServletResponse response) throws IOException {
+        ApiExceptionHandler.writeUnauthorized(response);
     }
 }

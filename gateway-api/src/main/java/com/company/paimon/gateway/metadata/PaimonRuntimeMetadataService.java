@@ -26,6 +26,7 @@ import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -47,6 +48,7 @@ public final class PaimonRuntimeMetadataService {
 
     private static final int MAX_RESULT_BYTES = 1_048_576;
     private static final int MAX_COLUMNS = 256;
+    private static final Duration RESULT_PUBLICATION_GRACE = Duration.ofSeconds(2);
     private static final String REDACTED = "[REDACTED]";
 
     private final JdbcTemplate jdbc;
@@ -115,23 +117,43 @@ public final class PaimonRuntimeMetadataService {
             List<TablePolicyService.VersionedPolicy> currentPolicies) {
         QueryJob job = findOrSubmit(key, request, kind);
         if (job.status() == QueryStatus.FINISHED) {
-            JsonNode data = loadResult(key, request, kind);
-            if (kind.ttl() == null) {
-                clearCompletedReservation(key, request);
-                return ready(kind, data, null, null);
+            try {
+                JsonNode data = loadResult(key, request, kind);
+                if (kind.ttl() == null) {
+                    clearCompletedReservation(key, request);
+                    return ready(kind, data, null, null);
+                }
+                Instant cachedAt = clock.instant();
+                Instant expiresAt = cachedAt.plus(kind.ttl());
+                cacheCompleted(key, request, data, cachedAt, expiresAt);
+                return ready(kind, data, cachedAt, expiresAt);
+            } catch (ResultUnavailableException unavailable) {
+                if (unavailable.isMissingPublication() && withinPublicationGrace(job)) {
+                    return pending(kind, job.queryId());
+                }
+                return rotateAndSubmit(key, request, kind, context, currentPolicies);
             }
-            Instant cachedAt = clock.instant();
-            Instant expiresAt = cachedAt.plus(kind.ttl());
-            cacheCompleted(key, request, data, cachedAt, expiresAt);
-            return ready(kind, data, cachedAt, expiresAt);
         }
         if (isFailedTerminal(job.status())) {
-            StoredRequest replacement = replaceFailedReservation(
-                    key, request, context, currentPolicies, clock.instant());
-            QueryJob replacementJob = findOrSubmit(key, replacement, kind);
-            return pending(kind, replacementJob.queryId());
+            return rotateAndSubmit(key, request, kind, context, currentPolicies);
         }
         return pending(kind, job.queryId());
+    }
+
+    private MetadataResult rotateAndSubmit(
+            RequestKey key,
+            StoredRequest request,
+            Kind kind,
+            TrustedRequestContext context,
+            List<TablePolicyService.VersionedPolicy> currentPolicies) {
+        StoredRequest replacement = replaceQueryReservation(
+                key, request, context, currentPolicies, clock.instant());
+        QueryJob replacementJob = findOrSubmit(key, replacement, kind);
+        return pending(kind, replacementJob.queryId());
+    }
+
+    private boolean withinPublicationGrace(QueryJob job) {
+        return clock.instant().isBefore(job.updatedAt().plus(RESULT_PUBLICATION_GRACE));
     }
 
     private QueryJob findOrSubmit(RequestKey key, StoredRequest request, Kind kind) {
@@ -158,9 +180,10 @@ public final class PaimonRuntimeMetadataService {
     private JsonNode loadResult(RequestKey key, StoredRequest request, Kind kind) {
         QueryResultRepository.ResultRecord result = results.findCurrent(
                         request.queryId(), request.attempt(), clock.instant())
-                .orElseThrow(ResultUnavailableException::new);
-        URI expected = URI.create(resultPaths.resultPath(
-                key.tenantId(), request.queryId(), request.attempt())).resolve("data.json");
+                .orElseThrow(ResultUnavailableException::missingPublication);
+        URI issuedRootUri = URI.create(resultPaths.resultPath(
+                key.tenantId(), request.queryId(), request.attempt()));
+        URI expected = issuedRootUri.resolve("data.json");
         if (!result.tenantId().equals(key.tenantId())
                 || !result.requesterId().equals(request.requesterId())
                 || !"JSON".equals(result.format())
@@ -169,15 +192,27 @@ public final class PaimonRuntimeMetadataService {
             throw new ResultUnavailableException();
         }
         try {
-            Path output = Path.of(expected);
-            if (!Files.isRegularFile(output)) {
+            Path issuedRoot = Path.of(issuedRootUri).toAbsolutePath().normalize();
+            Path output = Path.of(expected).toAbsolutePath().normalize();
+            if (Files.isSymbolicLink(output)
+                    || !Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS)) {
+                throw new ResultUnavailableException();
+            }
+            Path realRoot = issuedRoot.toRealPath();
+            Path realOutput = output.toRealPath();
+            if (!realOutput.startsWith(realRoot)
+                    || Files.size(realOutput) != result.size()) {
                 throw new ResultUnavailableException();
             }
             byte[] content;
-            try (InputStream input = Files.newInputStream(output)) {
+            try (InputStream input = Files.newInputStream(output, LinkOption.NOFOLLOW_LINKS)) {
                 content = input.readNBytes(MAX_RESULT_BYTES + 1);
             }
-            if (content.length > MAX_RESULT_BYTES) {
+            if (Files.isSymbolicLink(output)
+                    || !output.toRealPath().equals(realOutput)
+                    || content.length > MAX_RESULT_BYTES
+                    || content.length != result.size()
+                    || !checksumMatches(content, result.checksum())) {
                 throw new ResultUnavailableException();
             }
             JsonNode parsed = json.reader()
@@ -228,7 +263,8 @@ public final class PaimonRuntimeMetadataService {
             for (int index = 0; index < row.size(); index++) {
                 JsonNode cell = row.get(index);
                 String column = columns.get(index).asText();
-                if (isSensitive(column)
+                if (column.equalsIgnoreCase("options")
+                        || isSensitive(column)
                         || (sensitiveOption && index == optionValueIndex)
                         || containsCredentialUri(cell)) {
                     safeRow.add(REDACTED);
@@ -308,9 +344,9 @@ public final class PaimonRuntimeMetadataService {
         return findRequired(key);
     }
 
-    private StoredRequest replaceFailedReservation(
+    private StoredRequest replaceQueryReservation(
             RequestKey key,
-            StoredRequest failed,
+            StoredRequest current,
             TrustedRequestContext context,
             List<TablePolicyService.VersionedPolicy> currentPolicies,
             Instant now) {
@@ -328,7 +364,7 @@ public final class PaimonRuntimeMetadataService {
                 policies.snapshot(context, currentPolicies),
                 timestamp(now),
                 key.tenantId(), key.catalog(), key.schema(), key.table(), key.kind().name(),
-                failed.queryId(), failed.attempt());
+                current.queryId(), current.attempt());
         if (updated == 0) {
             return findRequired(key);
         }
@@ -488,7 +524,8 @@ public final class PaimonRuntimeMetadataService {
     private static boolean isFailedTerminal(QueryStatus status) {
         return status == QueryStatus.FAILED
                 || status == QueryStatus.CANCELLED
-                || status == QueryStatus.TIMEOUT;
+                || status == QueryStatus.TIMEOUT
+                || status == QueryStatus.CLEANED;
     }
 
     private static MetadataResult pending(Kind kind, UUID queryId) {
@@ -510,6 +547,17 @@ public final class PaimonRuntimeMetadataService {
                 digest.update(bytes);
             }
             return "runtime-metadata:" + HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException failure) {
+            throw new IllegalStateException("SHA-256 is unavailable", failure);
+        }
+    }
+
+    private static boolean checksumMatches(byte[] content, String expected) {
+        try {
+            String actual = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));
+            return MessageDigest.isEqual(
+                    actual.getBytes(StandardCharsets.US_ASCII),
+                    expected.getBytes(StandardCharsets.US_ASCII));
         } catch (NoSuchAlgorithmException failure) {
             throw new IllegalStateException("SHA-256 is unavailable", failure);
         }
@@ -598,12 +646,27 @@ public final class PaimonRuntimeMetadataService {
 
     public static final class ResultUnavailableException extends RuntimeException {
 
+        private final boolean missingPublication;
+
         public ResultUnavailableException() {
-            super("Runtime metadata result is unavailable");
+            this(false, null);
         }
 
         private ResultUnavailableException(Throwable cause) {
+            this(false, cause);
+        }
+
+        private ResultUnavailableException(boolean missingPublication, Throwable cause) {
             super("Runtime metadata result is unavailable", cause);
+            this.missingPublication = missingPublication;
+        }
+
+        private static ResultUnavailableException missingPublication() {
+            return new ResultUnavailableException(true, null);
+        }
+
+        private boolean isMissingPublication() {
+            return missingPublication;
         }
     }
 

@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -346,25 +347,243 @@ class PaimonRuntimeMetadataServiceTest {
     }
 
     @Test
-    void malformedAndOversizedResultsFailClosedWithoutPathOrPayloadDetails() throws Exception {
+    void expiredFinishedResultRotatesToANewPendingQuery() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("snapshots");
+        complete(finished, validResult("expired"));
+        clock.advance(Duration.ofMinutes(10));
+
+        PaimonRuntimeMetadataService.MetadataResult replacement = fetch("snapshots");
+
+        assertThat(replacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
+        assertThat(flink.submissions()).hasSize(2);
+    }
+
+    @Test
+    void missingFinishedPublicationGetsBriefGraceThenRotates() {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("snapshots");
+        finishWithoutPublication(finished);
+
+        PaimonRuntimeMetadataService.MetadataResult duringGrace = fetch("snapshots");
+        clock.advance(Duration.ofSeconds(5));
+        PaimonRuntimeMetadataService.MetadataResult replacement = fetch("snapshots");
+
+        assertThat(duringGrace.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(duringGrace.queryId()).isEqualTo(finished.queryId());
+        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
+        assertThat(flink.submissions()).hasSize(2);
+    }
+
+    @Test
+    void resultPublishedDuringFinishedReadRaceKeepsReservationDuringGrace() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("snapshots");
+        complete(finished, validResult("published"));
+        QueryResultRepository delayedVisibility = new QueryResultRepository() {
+            private boolean firstRead = true;
+
+            @Override
+            public ResultRecord save(ResultRecord result) {
+                return results.save(result);
+            }
+
+            @Override
+            public Optional<ResultRecord> findCurrent(UUID queryId, int attempt, Instant now) {
+                if (firstRead) {
+                    firstRead = false;
+                    return Optional.empty();
+                }
+                return results.findCurrent(queryId, attempt, now);
+            }
+
+            @Override
+            public void revoke(UUID queryId, int attempt, Instant revokedAt) {
+                results.revoke(queryId, attempt, revokedAt);
+            }
+        };
+        PaimonRuntimeMetadataService racingService = new PaimonRuntimeMetadataService(
+                jdbc, policies, submissions, jobs, delayedVisibility, resultPaths, json, clock);
+
+        PaimonRuntimeMetadataService.MetadataResult duringGrace = racingService.fetch(
+                TENANT_A, "sales", "reporting", "orders", "snapshots");
+
+        assertThat(duringGrace.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(duringGrace.queryId()).isEqualTo(finished.queryId());
+        assertThat(flink.submissions()).hasSize(1);
+    }
+
+    @Test
+    void missingFinishedPublicationRecoversAfterServiceRestart() {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("schemas");
+        finishWithoutPublication(finished);
+        clock.advance(Duration.ofSeconds(5));
+
+        PaimonRuntimeMetadataService restarted = newService();
+        PaimonRuntimeMetadataService.MetadataResult replacement = restarted.fetch(
+                TENANT_A, "sales", "reporting", "orders", "schemas");
+
+        assertThat(replacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
+        assertThat(flink.submissions()).hasSize(2);
+    }
+
+    @Test
+    void concurrentMalformedFinishedResultRetryCreatesOneReplacement() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult malformed = fetch("snapshots");
+        complete(malformed, "not-json");
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            Future<PaimonRuntimeMetadataService.MetadataResult> first =
+                    executor.submit(() -> fetchAfterBarrier(ready, start));
+            Future<PaimonRuntimeMetadataService.MetadataResult> second =
+                    executor.submit(() -> fetchAfterBarrier(ready, start));
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+
+            List<UUID> queryIds = List.of(
+                    first.get(5, TimeUnit.SECONDS).queryId(),
+                    second.get(5, TimeUnit.SECONDS).queryId());
+
+            assertThat(queryIds.stream().distinct()).containsExactly(queryIds.get(0));
+            assertThat(queryIds.get(0)).isNotEqualTo(malformed.queryId());
+            assertThat(queryCount()).isEqualTo(2);
+            assertThat(flink.submissions()).hasSize(2);
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void cleanedRuntimeMetadataQueryRotatesToANewPendingQuery() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("snapshots");
+        complete(finished, validResult("cleaned"));
+        clean(finished);
+
+        PaimonRuntimeMetadataService.MetadataResult replacement = fetch("snapshots");
+
+        assertThat(replacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
+        assertThat(flink.submissions()).hasSize(2);
+    }
+
+    @Test
+    void malformedAndOversizedFinishedResultsRotateWithoutExposingPayloadDetails() throws Exception {
         authorize(TENANT_A, "sales", "reporting", "orders", true, false);
         PaimonRuntimeMetadataService.MetadataResult malformed = fetch("snapshots");
         complete(malformed, "file:///private/result secret-job-token");
 
-        assertThatThrownBy(() -> fetch("snapshots"))
-                .isInstanceOf(PaimonRuntimeMetadataService.ResultUnavailableException.class)
-                .hasMessage("Runtime metadata result is unavailable")
-                .hasMessageNotContaining("private")
-                .hasMessageNotContaining("secret-job-token")
-                .hasMessageNotContaining(resultRoot.toString());
+        PaimonRuntimeMetadataService.MetadataResult malformedReplacement = fetch("snapshots");
 
         PaimonRuntimeMetadataService.MetadataResult oversized = fetch("schemas");
         complete(oversized, "x".repeat(1_048_577));
 
-        assertThatThrownBy(() -> fetch("schemas"))
-                .isInstanceOf(PaimonRuntimeMetadataService.ResultUnavailableException.class)
-                .hasMessage("Runtime metadata result is unavailable")
-                .hasMessageNotContaining(resultRoot.toString());
+        PaimonRuntimeMetadataService.MetadataResult oversizedReplacement = fetch("schemas");
+
+        assertThat(malformedReplacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(malformedReplacement.queryId()).isNotEqualTo(malformed.queryId());
+        assertThat(oversizedReplacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(oversizedReplacement.queryId()).isNotEqualTo(oversized.queryId());
+        assertThat(json.writeValueAsString(List.of(malformedReplacement, oversizedReplacement)))
+                .doesNotContain("private", "secret-job-token", resultRoot.toString());
+    }
+
+    @Test
+    void resultOverKindRowLimitRotatesToANewPendingQuery() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("files");
+        complete(finished, resultWithShape(1, 101, 1));
+
+        PaimonRuntimeMetadataService.MetadataResult replacement = fetch("files");
+
+        assertThat(replacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
+    }
+
+    @Test
+    void resultOverColumnLimitRotatesToANewPendingQuery() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("snapshots");
+        complete(finished, resultWithShape(257, 1, 257));
+
+        PaimonRuntimeMetadataService.MetadataResult replacement = fetch("snapshots");
+
+        assertThat(replacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
+    }
+
+    @Test
+    void mismatchedResultRowShapeRotatesToANewPendingQuery() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("partitions");
+        complete(finished, resultWithShape(2, 1, 1));
+
+        PaimonRuntimeMetadataService.MetadataResult replacement = fetch("partitions");
+
+        assertThat(replacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
+    }
+
+    @Test
+    void symbolicLinkResultRotatesToANewPendingQuery() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("snapshots");
+        QueryJob job = jobs.find(finished.queryId(), 0);
+        String token = submissions.jobToken(job);
+        submissions.applyCallback(new QueryCallback(
+                job.queryId(), job.attempt(), UUID.randomUUID(), QueryStatus.RUNNING, token));
+        Path output = resultOutput(finished);
+        Files.createDirectories(output.getParent());
+        Path outsideIssuedRoot = resultRoot.resolve("outside-issued-result-root.json");
+        Files.writeString(outsideIssuedRoot, validResult("outside"));
+        Files.createSymbolicLink(output, outsideIssuedRoot.toAbsolutePath());
+        submissions.applyCallback(new QueryCallback(
+                job.queryId(), job.attempt(), UUID.randomUUID(), QueryStatus.FINISHED,
+                token, output.toUri(), "JSON"));
+
+        PaimonRuntimeMetadataService.MetadataResult replacement = fetch("snapshots");
+
+        assertThat(replacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
+    }
+
+    @Test
+    void sameLengthPostPublicationMutationRotatesToANewPendingQuery() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("schemas");
+        String published = validResult("alpha");
+        String mutated = validResult("omega");
+        assertThat(mutated.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .hasSameSizeAs(published.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        complete(finished, published);
+        Files.writeString(resultOutput(finished), mutated);
+
+        PaimonRuntimeMetadataService.MetadataResult replacement = fetch("schemas");
+
+        assertThat(replacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
+    }
+
+    @Test
+    void postPublicationSizeChangeRotatesToANewPendingQuery() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+        PaimonRuntimeMetadataService.MetadataResult finished = fetch("partitions");
+        String published = validResult("size-check");
+        complete(finished, published);
+        Files.writeString(resultOutput(finished), published + " ");
+
+        PaimonRuntimeMetadataService.MetadataResult replacement = fetch("partitions");
+
+        assertThat(replacement.status()).isEqualTo(PaimonRuntimeMetadataService.Status.PENDING);
+        assertThat(replacement.queryId()).isNotEqualTo(finished.queryId());
     }
 
     @Test
@@ -388,6 +607,29 @@ class PaimonRuntimeMetadataServiceTest {
                 "AKIA-RAW-CREDENTIAL", "raw-secret", "raw-result-signature");
         assertThat(json.writeValueAsString(fetch("options").data()))
                 .doesNotContain("AKIA-RAW-CREDENTIAL", "raw-secret", "raw-result-signature");
+    }
+
+    @Test
+    void schemaAndPartitionOptionsCellsAreRedactedBeforeReturningOrCaching() throws Exception {
+        authorize(TENANT_A, "sales", "reporting", "orders", true, false);
+
+        for (String kind : List.of("schemas", "partitions")) {
+            PaimonRuntimeMetadataService.MetadataResult pending = fetch(kind);
+            complete(pending, """
+                    {"columns":["id","options"],"types":["BIGINT","STRING"],"rows":[
+                      [1,{"access-key":"AKIA-NESTED-CREDENTIAL"}],
+                      [2,{"secret-key":"nested-raw-secret"}],
+                      [3,"token:nested-raw-token"],
+                      [4,"https://bucket.test/path?X-Amz-Signature=nested-signature"]
+                    ],"truncated":false}
+                    """);
+
+            PaimonRuntimeMetadataService.MetadataResult ready = fetch(kind);
+            PaimonRuntimeMetadataService.MetadataResult cached = fetch(kind);
+
+            assertSanitizedOptionsCell(ready.data());
+            assertSanitizedOptionsCell(cached.data());
+        }
     }
 
     private PaimonRuntimeMetadataService newService() {
@@ -430,8 +672,7 @@ class PaimonRuntimeMetadataServiceTest {
         String token = submissions.jobToken(submitted);
         submissions.applyCallback(new QueryCallback(
                 submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.RUNNING, token));
-        Path output = Path.of(URI.create(resultPaths.resultPath(
-                submitted.tenantId(), submitted.queryId(), submitted.attempt()))).resolve("data.json");
+        Path output = resultOutput(pending);
         Files.createDirectories(output.getParent());
         Files.writeString(output, content);
         submissions.applyCallback(new QueryCallback(
@@ -448,6 +689,27 @@ class PaimonRuntimeMetadataServiceTest {
                 submitted.queryId(), submitted.attempt(), UUID.randomUUID(), terminalStatus, token));
     }
 
+    private Path resultOutput(PaimonRuntimeMetadataService.MetadataResult pending) {
+        QueryJob job = jobs.find(pending.queryId(), 0);
+        return Path.of(URI.create(resultPaths.resultPath(
+                job.tenantId(), job.queryId(), job.attempt()))).resolve("data.json");
+    }
+
+    private void finishWithoutPublication(PaimonRuntimeMetadataService.MetadataResult pending) {
+        QueryJob submitted = jobs.find(pending.queryId(), 0);
+        String token = submissions.jobToken(submitted);
+        submissions.applyCallback(new QueryCallback(
+                submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.RUNNING, token));
+        submissions.applyCallback(new QueryCallback(
+                submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.FINISHED, token));
+    }
+
+    private void clean(PaimonRuntimeMetadataService.MetadataResult finished) {
+        QueryJob job = jobs.find(finished.queryId(), 0);
+        submissions.applyCallback(new QueryCallback(
+                job.queryId(), job.attempt(), UUID.randomUUID(), QueryStatus.CLEANED, submissions.jobToken(job)));
+    }
+
     private int queryCount() {
         return jdbc.queryForObject("SELECT COUNT(*) FROM query_job", Integer.class);
     }
@@ -456,6 +718,35 @@ class PaimonRuntimeMetadataServiceTest {
         return """
                 {"columns":["value"],"types":["STRING"],"rows":[["%s"]],"truncated":false}
                 """.formatted(value);
+    }
+
+    private String resultWithShape(int columnCount, int rowCount, int rowWidth) throws Exception {
+        var root = json.createObjectNode();
+        var columns = root.putArray("columns");
+        var types = root.putArray("types");
+        for (int column = 0; column < columnCount; column++) {
+            columns.add("column_" + column);
+            types.add("STRING");
+        }
+        var rows = root.putArray("rows");
+        for (int rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+            var row = rows.addArray();
+            for (int column = 0; column < rowWidth; column++) {
+                row.add("value");
+            }
+        }
+        root.put("truncated", false);
+        return json.writeValueAsString(root);
+    }
+
+    private void assertSanitizedOptionsCell(JsonNode data) throws Exception {
+        String serialized = json.writeValueAsString(data);
+        assertThat(serialized).contains("[REDACTED]");
+        assertThat(serialized).doesNotContain(
+                "AKIA-NESTED-CREDENTIAL", "nested-raw-secret", "nested-raw-token", "nested-signature");
+        for (JsonNode row : data.path("rows")) {
+            assertThat(row.path(1).asText()).isEqualTo("[REDACTED]");
+        }
     }
 
     private static final class RecordingFlinkJobGateway implements FlinkJobGateway {

@@ -192,6 +192,34 @@
 - [ ] 运行前端全套测试与构建。
 - [ ] 提交：`feat: complete web operations console`。
 
+### Task 7A: Flink 运行时恢复与可部署配置
+
+**Why added:** 只读部署盘点证明 `FlinkStatusReconciler` 未注册为 Bean 且没有调度/CR 读取入口；Runner image、jar URI、Session Deployment 和 Export ServiceAccount 仍硬编码，Job Token 也没有过期时间。直接进入容器化会得到可构建但不能可靠恢复或安全配置的部署包。
+
+**Files:**
+- Modify: `gateway-api/src/main/java/com/company/paimon/gateway/job/JobTokenService.java`
+- Modify: `gateway-api/src/main/java/com/company/paimon/gateway/job/QueryJobStore.java`
+- Modify: `gateway-api/src/main/java/com/company/paimon/gateway/job/JdbcQueryJobStore.java`
+- Modify: `gateway-api/src/main/java/com/company/paimon/gateway/flink/FlinkJobGateway.java`
+- Modify: `gateway-api/src/main/java/com/company/paimon/gateway/flink/Fabric8FlinkJobGateway.java`
+- Modify: `gateway-api/src/main/java/com/company/paimon/gateway/flink/FlinkStatusReconciler.java`
+- Create: `gateway-api/src/main/java/com/company/paimon/gateway/flink/FlinkStatusRecovery.java`
+- Modify: `gateway-api/src/main/java/com/company/paimon/gateway/GatewayRuntimeConfiguration.java`
+- Modify: `gateway-api/src/main/resources/application.yml`
+- Test: focused unit, Fabric8 resource, scheduler and PostgreSQL-mode integration tests.
+
+**Interfaces:**
+- Runner image、`local:///opt/flink/usrlib/paimon-query-runner.jar`、Session Deployment、Flink ServiceAccount 与 recovery batch/interval 均来自受校验配置，不再使用 `your-registry` 或 `/opt/flink/lib` 硬编码。
+- Store 以有界批次返回 `SUBMITTED|RUNNING` 的可协调任务；Recovery 按 CR 类型/名称读取实际状态，仅把匹配 label/attempt 的终态通过现有幂等状态机写回。
+- CR 不存在、非终态、标签不匹配或暂时读取失败均不得伪造终态；单个失败不阻塞批次其余任务。
+- Job Token 使用带版本、过期时间、queryId 与 attempt 绑定的 HMAC 格式；默认 24 小时且可配置，解析有界、常量时间验签，过期 Token 不得读取 descriptor 或提交 callback。
+
+- [ ] 先写失败测试证明无调度恢复、硬编码部署字段和永久 Token 的当前行为。
+- [ ] 验证 Preview/Runtime Metadata 的 `FlinkSessionJob` 与 Export `FlinkDeployment` 使用同一配置镜像/JAR；Export 明确 ServiceAccount 和共享 PVC。
+- [ ] 验证 recovery 重启后可处理终态、并发 callback 幂等、缺失 CR 不误判、批次部分失败隔离。
+- [ ] 运行 Gateway 全套与 Runner 回归。
+- [ ] 提交：`feat: complete flink runtime recovery`。
+
 ### Task 8: 容器化与 Kubernetes 部署包
 
 **Files:**

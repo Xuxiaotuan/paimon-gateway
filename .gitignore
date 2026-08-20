@@ -1,0 +1,8 @@
+# Maven build outputs
+target/
+
+# Local agent state
+.omc/
+
+# Local task-planning artifacts
+.superpowers/sdd/

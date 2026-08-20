@@ -106,8 +106,10 @@ public final class QueryLifecycleService {
         }
         try {
             cleanup.cancel(job);
+            submissions.completeCancellation(job);
             audit.cancelled(job, QueryAuditService.CancellationOutcome.SUCCESS);
         } catch (QueryCleanupService.CancellationException failure) {
+            submissions.releaseCancellation(job);
             QueryAuditService.CancellationOutcome outcome = switch (failure.outcome()) {
                 case FAILED -> QueryAuditService.CancellationOutcome.FAILED;
                 case PARTIAL_FAILURE -> QueryAuditService.CancellationOutcome.PARTIAL_FAILURE;

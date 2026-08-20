@@ -8,7 +8,11 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class FlinkStatusRecovery {
 
@@ -18,13 +22,17 @@ public final class FlinkStatusRecovery {
     private final FlinkJobGateway flink;
     private final FlinkStatusReconciler reconciler;
     private final int batchSize;
+    private final Clock clock;
+    private final Duration deferDelay;
+    private final AtomicBoolean recovering = new AtomicBoolean();
 
     public FlinkStatusRecovery(
             QueryJobStore store,
             FlinkJobGateway flink,
             FlinkStatusReconciler reconciler,
             int batchSize,
-            long intervalMs) {
+            long intervalMs,
+            Clock clock) {
         this.store = Objects.requireNonNull(store, "store");
         this.flink = Objects.requireNonNull(flink, "flink");
         this.reconciler = Objects.requireNonNull(reconciler, "reconciler");
@@ -35,6 +43,8 @@ public final class FlinkStatusRecovery {
             throw new IllegalArgumentException("recovery interval must be at least 1000ms");
         }
         this.batchSize = batchSize;
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.deferDelay = Duration.ofMillis(intervalMs);
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -48,17 +58,36 @@ public final class FlinkStatusRecovery {
     }
 
     public int recover() {
-        int applied = 0;
-        for (QueryJob job : store.reconcilable(batchSize)) {
-            try {
-                if (flink.resource(job).flatMap(resource -> reconciler.reconcile(job, resource)).isPresent()) {
-                    applied++;
-                }
-            } catch (RuntimeException failure) {
-                LOG.warn("Flink status recovery failed for query {}/{} ({})",
-                        job.queryId(), job.attempt(), failure.getClass().getSimpleName());
-            }
+        if (!recovering.compareAndSet(false, true)) {
+            return 0;
         }
-        return applied;
+        try {
+            Instant now = clock.instant();
+            int applied = 0;
+            for (QueryJob job : store.claimReconciliation(now, now.plusSeconds(30), batchSize)) {
+                try {
+                    if (flink.resource(job).flatMap(resource -> reconciler.reconcile(job, resource)).isPresent()) {
+                        applied++;
+                    }
+                } catch (RuntimeException failure) {
+                    LOG.warn("Flink status recovery failed for query {}/{} ({})",
+                            job.queryId(), job.attempt(), failure.getClass().getSimpleName());
+                } finally {
+                    defer(job);
+                }
+            }
+            return applied;
+        } finally {
+            recovering.set(false);
+        }
+    }
+
+    private void defer(QueryJob job) {
+        try {
+            store.deferReconciliation(job, clock.instant().plus(deferDelay));
+        } catch (RuntimeException failure) {
+            LOG.warn("Flink status recovery defer failed for query {}/{} ({})",
+                    job.queryId(), job.attempt(), failure.getClass().getSimpleName());
+        }
     }
 }

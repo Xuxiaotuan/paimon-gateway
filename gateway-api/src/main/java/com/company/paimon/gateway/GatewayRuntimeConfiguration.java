@@ -83,8 +83,9 @@ public class GatewayRuntimeConfiguration {
             FlinkJobGateway flink,
             FlinkStatusReconciler reconciler,
             @Value("${flink.recovery-batch-size:100}") int batchSize,
-            @Value("${flink.recovery-interval-ms:30000}") long intervalMs) {
-        return new FlinkStatusRecovery(store, flink, reconciler, batchSize, intervalMs);
+            @Value("${flink.recovery-interval-ms:30000}") long intervalMs,
+            Clock clock) {
+        return new FlinkStatusRecovery(store, flink, reconciler, batchSize, intervalMs, clock);
     }
 
     @Bean

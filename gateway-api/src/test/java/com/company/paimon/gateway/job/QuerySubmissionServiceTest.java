@@ -223,6 +223,21 @@ class QuerySubmissionServiceTest {
     }
 
     @Test
+    void terminalCallbackAtomicallyBridgesAConsumedRunningCallback() {
+        QueryJob submitted = service.submit(submission("lost-running-callback"));
+        QueryCallback finished = new QueryCallback(
+                submitted.queryId(), submitted.attempt(), UUID.randomUUID(), FINISHED, service.jobToken(submitted));
+
+        QueryJobTransitionResult result = service.applyCallback(finished);
+        QueryJobTransitionResult replay = service.applyCallback(finished);
+
+        assertThat(result.applied()).isTrue();
+        assertThat(result.job().status()).isEqualTo(FINISHED);
+        assertThat(replay.applied()).isFalse();
+        assertThat(store.find(submitted.queryId(), submitted.attempt()).status()).isEqualTo(FINISHED);
+    }
+
+    @Test
     void validJobTokenReturnsOnlyTheServerIssuedRuntimeDescriptor() {
         QueryJob submitted = service.submit(new QuerySubmission(
                 "tenant-a", "requester-a", "PREVIEW", "{}", "key-runtime", "sales", "reporting",

@@ -806,7 +806,7 @@ class PolicyAuditIT {
     }
 
     @Test
-    void outOfOrderFinishedCallbackRemainsRetryableAfterRunningArrives() {
+    void finishedCallbackAtomicallyBridgesAConsumedRunningCallback() {
         policies.put(
                 new TrustedRequestContext("tenant-a", "owner-a"),
                 "sales",
@@ -824,15 +824,22 @@ class PolicyAuditIT {
         String token = submissions.jobToken(submitted);
         UUID finishedEvent = UUID.randomUUID();
 
-        assertThat(callback(queryId, finishedEvent, "FINISHED", token, null).getStatusCode())
-                .isEqualTo(HttpStatus.CONFLICT);
+        ResponseEntity<JsonNode> finished = callback(queryId, finishedEvent, "FINISHED", token, null);
+        assertThat(finished.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(finished.getBody().path("applied").asBoolean()).isTrue();
+        assertThat(callback(queryId, finishedEvent, "FINISHED", token, null).getBody()
+                .path("applied").asBoolean()).isFalse();
         assertThat(callback(queryId, UUID.randomUUID(), "RUNNING", token, null).getStatusCode())
                 .isEqualTo(HttpStatus.OK);
-        ResponseEntity<JsonNode> retried = callback(queryId, finishedEvent, "FINISHED", token, null);
-
-        assertThat(retried.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(retried.getBody().path("applied").asBoolean()).isTrue();
         assertThat(jobs.find(queryId, 0).status()).isEqualTo(QueryStatus.FINISHED);
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM query_job_transition_event
+                WHERE query_id = ? AND from_status = 'SUBMITTED' AND to_status = 'RUNNING'
+                """, Integer.class, queryId)).isOne();
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM query_job_transition_event
+                WHERE query_id = ? AND from_status = 'RUNNING' AND to_status = 'FINISHED'
+                """, Integer.class, queryId)).isOne();
     }
 
     private ResponseEntity<JsonNode> callback(

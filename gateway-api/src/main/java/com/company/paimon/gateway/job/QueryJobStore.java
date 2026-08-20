@@ -21,7 +21,9 @@ public interface QueryJobStore extends QueryJobTransitionStore {
 
     QueryJob findOwned(UUID queryId, int attempt, String tenantId, String requesterId);
 
-    List<QueryJob> reconcilable(int limit);
+    List<QueryJob> claimReconciliation(Instant now, Instant leaseUntil, int limit);
+
+    void deferReconciliation(QueryJob job, Instant nextAttemptAt);
 
     List<QueryJob> pendingDispatches(Instant now, int limit);
 
@@ -33,7 +35,8 @@ public interface QueryJobStore extends QueryJobTransitionStore {
 
     void releaseDispatch(QueryJob job, Instant updatedAt, Instant nextAttemptAt);
 
-    CancellationClaimResult claimCancellation(QueryJob job, Instant cancelledAt);
+    CancellationClaimResult claimCancellation(
+            QueryJob job, QueryJobStateMachine stateMachine, Instant cancelledAt);
 
     boolean claimCancellation(QueryJob job, Instant now, Instant leaseUntil);
 

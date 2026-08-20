@@ -95,19 +95,49 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     }
 
     @Override
-    public List<QueryJob> reconcilable(int limit) {
+    public List<QueryJob> claimReconciliation(Instant now, Instant leaseUntil, int limit) {
+        Objects.requireNonNull(now, "now");
+        Objects.requireNonNull(leaseUntil, "leaseUntil");
+        if (!leaseUntil.isAfter(now)) {
+            throw new IllegalArgumentException("leaseUntil must be after now");
+        }
         if (limit <= 0 || limit > 500) {
             throw new IllegalArgumentException("limit must be between 1 and 500");
         }
-        return jdbc.query("""
-                        SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
-                               catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                               max_rows_override
-                        FROM query_job
-                        WHERE status IN ('SUBMITTED', 'RUNNING')
-                        ORDER BY updated_at, query_id, attempt
-                        LIMIT ?
-                        """, this::job, limit);
+        return transactions.execute(status -> {
+            List<QueryJob> claimed = jdbc.query("""
+                            SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
+                                   catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
+                                   max_rows_override
+                            FROM query_job
+                            WHERE status IN ('SUBMITTED', 'RUNNING')
+                              AND reconcile_after <= ?
+                              AND (reconcile_lease_until IS NULL OR reconcile_lease_until <= ?)
+                            ORDER BY reconcile_after, updated_at, query_id, attempt
+                            LIMIT ?
+                            FOR UPDATE SKIP LOCKED
+                            """, this::job, timestamp(now), timestamp(now), limit);
+            for (QueryJob job : claimed) {
+                jdbc.update("""
+                                UPDATE query_job SET reconcile_lease_until = ?
+                                WHERE query_id = ? AND attempt = ?
+                                """,
+                        timestamp(leaseUntil), job.queryId(), job.attempt());
+            }
+            return claimed;
+        });
+    }
+
+    @Override
+    public void deferReconciliation(QueryJob job, Instant nextAttemptAt) {
+        Objects.requireNonNull(job, "job");
+        Objects.requireNonNull(nextAttemptAt, "nextAttemptAt");
+        jdbc.update("""
+                        UPDATE query_job
+                        SET reconcile_after = ?, reconcile_lease_until = NULL
+                        WHERE query_id = ? AND attempt = ? AND status IN ('SUBMITTED', 'RUNNING')
+                        """,
+                timestamp(nextAttemptAt), job.queryId(), job.attempt());
     }
 
     @Override
@@ -224,21 +254,38 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     }
 
     @Override
-    public CancellationClaimResult claimCancellation(QueryJob job, Instant cancelledAt) {
+    public CancellationClaimResult claimCancellation(
+            QueryJob job, QueryJobStateMachine stateMachine, Instant cancelledAt) {
         Objects.requireNonNull(job, "job");
+        Objects.requireNonNull(stateMachine, "stateMachine");
         Objects.requireNonNull(cancelledAt, "cancelledAt");
         return transactions.execute(status -> {
             QueryJob current = lockJob(job.queryId(), job.attempt());
             if (current.status().isTerminal()) {
                 return CancellationClaimResult.TERMINAL;
             }
-            jdbc.update("""
+            QueryStatus cancelled = stateMachine.transition(current.status(), QueryStatus.CANCELLED);
+            insertTransition(
+                    current.queryId(), current.attempt(), cancellationEventId(current),
+                    current.status(), cancelled, cancelledAt);
+            updateStatus(current.queryId(), current.attempt(), cancelled, cancelledAt);
+            int updated = jdbc.update("""
                             UPDATE query_dispatch_outbox
-                            SET dispatch_state = 'CANCELLED', lease_until = NULL, next_attempt_at = ?, updated_at = ?
+                            SET dispatch_state = 'CANCEL_PENDING', lease_until = NULL,
+                                next_attempt_at = ?, updated_at = ?
                             WHERE query_id = ? AND attempt = ?
-                              AND dispatch_state IN ('PENDING', 'DISPATCHING', 'DISPATCHED')
                             """,
                     timestamp(cancelledAt), timestamp(cancelledAt), job.queryId(), job.attempt());
+            if (updated == 0) {
+                jdbc.update("""
+                                INSERT INTO query_dispatch_outbox (
+                                    query_id, attempt, dispatch_state, lease_until, created_at, updated_at,
+                                    dispatched_at, dispatch_attempt_count, next_attempt_at)
+                                VALUES (?, ?, 'CANCEL_PENDING', NULL, ?, ?, NULL, 0, ?)
+                                """,
+                        job.queryId(), job.attempt(), timestamp(cancelledAt), timestamp(cancelledAt),
+                        timestamp(cancelledAt));
+            }
             return CancellationClaimResult.CLAIMED;
         });
     }
@@ -297,6 +344,26 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return transactions.execute(status -> applyTransition(transition, stateMachine, updatedAt));
     }
 
+    @Override
+    public QueryJobTransitionResult claimAndApplyTerminal(
+            UUID queryId,
+            int attempt,
+            UUID terminalEventId,
+            QueryStatus terminalStatus,
+            UUID syntheticRunningEventId,
+            QueryJobStateMachine stateMachine,
+            Instant updatedAt) {
+        Objects.requireNonNull(queryId, "queryId");
+        Objects.requireNonNull(terminalEventId, "terminalEventId");
+        Objects.requireNonNull(terminalStatus, "terminalStatus");
+        Objects.requireNonNull(syntheticRunningEventId, "syntheticRunningEventId");
+        Objects.requireNonNull(stateMachine, "stateMachine");
+        Objects.requireNonNull(updatedAt, "updatedAt");
+        return transactions.execute(status -> applyTerminal(
+                queryId, attempt, terminalEventId, terminalStatus,
+                syntheticRunningEventId, stateMachine, updatedAt));
+    }
+
     private SubmissionClaim createOrLoad(
             QueryJob candidate,
             String idempotencyKey,
@@ -312,13 +379,14 @@ public final class JdbcQueryJobStore implements QueryJobStore {
                         INSERT INTO query_job (
                             query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                             catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                            max_rows_override)
-                        VALUES (?, ?, ?, ?, ?, ?, CAST(? AS JSONB), ?, ?, ?, ?, ?, ?, ?, ?)
+                            max_rows_override, reconcile_after)
+                        VALUES (?, ?, ?, ?, ?, ?, CAST(? AS JSONB), ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                 submitted.queryId(), submitted.attempt(), submitted.status().name(), submitted.intent(),
                 submitted.requesterId(), submitted.tenantId(), submitted.policySnapshot(), submitted.catalog(),
                 submitted.schema(), submitted.sql(), submitted.crName(), timestamp(submitted.createdAt()),
-                timestamp(submitted.updatedAt()), submitted.exportFormat(), submitted.maxRowsOverride());
+                timestamp(submitted.updatedAt()), submitted.exportFormat(), submitted.maxRowsOverride(),
+                timestamp(submitted.updatedAt()));
         jdbc.update("""
                         INSERT INTO query_job_transition_event (
                             query_id, attempt, event_id, from_status, to_status, created_at)
@@ -423,6 +491,64 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return new QueryJobTransitionResult(current.withStatus(next, updatedAt), true);
     }
 
+    private QueryJobTransitionResult applyTerminal(
+            UUID queryId,
+            int attempt,
+            UUID terminalEventId,
+            QueryStatus terminalStatus,
+            UUID syntheticRunningEventId,
+            QueryJobStateMachine stateMachine,
+            Instant updatedAt) {
+        QueryJob current = lockJob(queryId, attempt);
+        if (transitionExists(queryId, attempt, terminalEventId) || current.status().isTerminal()) {
+            return new QueryJobTransitionResult(current, false);
+        }
+        if (current.status() == QueryStatus.SUBMITTED) {
+            QueryStatus running = stateMachine.transition(QueryStatus.SUBMITTED, QueryStatus.RUNNING);
+            insertTransition(queryId, attempt, syntheticRunningEventId, QueryStatus.SUBMITTED, running, updatedAt);
+            updateStatus(queryId, attempt, running, updatedAt);
+            current = current.withStatus(running, updatedAt);
+        } else if (current.status() != QueryStatus.RUNNING) {
+            throw new InvalidQueryJobTransitionException(
+                    "Query job cannot accept a terminal runtime observation", current.status());
+        }
+        QueryStatus next = stateMachine.transition(QueryStatus.RUNNING, terminalStatus);
+        insertTransition(queryId, attempt, terminalEventId, QueryStatus.RUNNING, next, updatedAt);
+        updateStatus(queryId, attempt, next, updatedAt);
+        return new QueryJobTransitionResult(current.withStatus(next, updatedAt), true);
+    }
+
+    private boolean transitionExists(UUID queryId, int attempt, UUID eventId) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT CASE WHEN COUNT(*) > 0 THEN TRUE ELSE FALSE END
+                FROM query_job_transition_event
+                WHERE query_id = ? AND attempt = ? AND event_id = ?
+                """, Boolean.class, queryId, attempt, eventId));
+    }
+
+    private void insertTransition(
+            UUID queryId,
+            int attempt,
+            UUID eventId,
+            QueryStatus fromStatus,
+            QueryStatus toStatus,
+            Instant updatedAt) {
+        jdbc.update("""
+                        INSERT INTO query_job_transition_event (
+                            query_id, attempt, event_id, from_status, to_status, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                queryId, attempt, eventId, fromStatus.name(), toStatus.name(), timestamp(updatedAt));
+    }
+
+    private void updateStatus(UUID queryId, int attempt, QueryStatus status, Instant updatedAt) {
+        jdbc.update("""
+                        UPDATE query_job SET status = ?, updated_at = ?
+                        WHERE query_id = ? AND attempt = ?
+                        """,
+                status.name(), timestamp(updatedAt), queryId, attempt);
+    }
+
     private QueryJob lockJob(UUID queryId, int attempt) {
         return jdbc.query("""
                         SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
@@ -504,6 +630,11 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     private static UUID submissionEventId(QueryJob job) {
         return UUID.nameUUIDFromBytes((job.queryId() + ":" + job.attempt() + ":SUBMITTED")
                 .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static UUID cancellationEventId(QueryJob job) {
+        return UUID.nameUUIDFromBytes((job.queryId() + ":" + job.attempt() + ":CANCELLED")
+                .getBytes(StandardCharsets.UTF_8));
     }
 
     private static Timestamp timestamp(Instant value) {

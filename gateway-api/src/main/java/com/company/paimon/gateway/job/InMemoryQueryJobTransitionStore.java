@@ -17,9 +17,13 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     private final Map<QueryJobEventIdentity, QueryJobTransitionResult> events = new HashMap<>();
     private final Map<QueryJobIdempotencyIdentity, ClaimedSubmission> idempotencyClaims = new HashMap<>();
     private final Map<QueryJobIdentity, DispatchState> dispatches = new HashMap<>();
+    private final Map<QueryJobIdentity, Instant> reconciliationAfter = new HashMap<>();
+    private final Map<QueryJobIdentity, Instant> reconciliationLeases = new HashMap<>();
 
     public synchronized void save(QueryJob job) {
-        jobs.put(QueryJobIdentity.from(job), job);
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        jobs.put(identity, job);
+        reconciliationAfter.putIfAbsent(identity, job.updatedAt());
     }
 
     public synchronized SubmissionClaim claimSubmission(
@@ -116,17 +120,21 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     }
 
     @Override
-    public synchronized CancellationClaimResult claimCancellation(QueryJob job, Instant cancelledAt) {
+    public synchronized CancellationClaimResult claimCancellation(
+            QueryJob job, QueryJobStateMachine stateMachine, Instant cancelledAt) {
+        Objects.requireNonNull(stateMachine, "stateMachine");
+        Objects.requireNonNull(cancelledAt, "cancelledAt");
         QueryJobIdentity identity = QueryJobIdentity.from(job);
-        if (find(job.queryId(), job.attempt()).status().isTerminal()) {
+        QueryJob current = find(job.queryId(), job.attempt());
+        if (current.status().isTerminal()) {
             return CancellationClaimResult.TERMINAL;
         }
-        DispatchState state = dispatches.get(identity);
-        if (state == null || state == DispatchState.CANCELLED
-                || state == DispatchState.CANCEL_PENDING || state == DispatchState.CANCELLING) {
-            return CancellationClaimResult.CLAIMED;
-        }
-        dispatches.put(identity, DispatchState.CANCELLED);
+        QueryStatus cancelled = stateMachine.transition(current.status(), QueryStatus.CANCELLED);
+        QueryJob updated = current.withStatus(cancelled, cancelledAt);
+        jobs.put(identity, updated);
+        events.put(new QueryJobEventIdentity(current.queryId(), current.attempt(), cancellationEventId(current)),
+                new QueryJobTransitionResult(updated, true));
+        dispatches.put(identity, DispatchState.CANCEL_PENDING);
         return CancellationClaimResult.CLAIMED;
     }
 
@@ -194,17 +202,43 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     }
 
     @Override
-    public synchronized List<QueryJob> reconcilable(int limit) {
+    public synchronized List<QueryJob> claimReconciliation(Instant now, Instant leaseUntil, int limit) {
+        Objects.requireNonNull(now, "now");
+        Objects.requireNonNull(leaseUntil, "leaseUntil");
+        if (!leaseUntil.isAfter(now)) {
+            throw new IllegalArgumentException("leaseUntil must be after now");
+        }
         if (limit <= 0 || limit > 500) {
             throw new IllegalArgumentException("limit must be between 1 and 500");
         }
-        return jobs.values().stream()
-                .filter(job -> job.status() == QueryStatus.SUBMITTED || job.status() == QueryStatus.RUNNING)
-                .sorted(Comparator.comparing(QueryJob::updatedAt)
-                        .thenComparing(QueryJob::queryId)
-                        .thenComparingInt(QueryJob::attempt))
+        List<QueryJob> claimed = jobs.entrySet().stream()
+                .filter(entry -> entry.getValue().status() == QueryStatus.SUBMITTED
+                        || entry.getValue().status() == QueryStatus.RUNNING)
+                .filter(entry -> !reconciliationAfter.get(entry.getKey()).isAfter(now))
+                .filter(entry -> reconciliationLeases.get(entry.getKey()) == null
+                        || !reconciliationLeases.get(entry.getKey()).isAfter(now))
+                .sorted(Comparator.comparing((Map.Entry<QueryJobIdentity, QueryJob> entry) ->
+                                reconciliationAfter.get(entry.getKey()))
+                        .thenComparing(entry -> entry.getValue().updatedAt())
+                        .thenComparing(entry -> entry.getValue().queryId())
+                        .thenComparingInt(entry -> entry.getValue().attempt()))
                 .limit(limit)
+                .map(Map.Entry::getValue)
                 .toList();
+        claimed.forEach(job -> reconciliationLeases.put(QueryJobIdentity.from(job), leaseUntil));
+        return claimed;
+    }
+
+    @Override
+    public synchronized void deferReconciliation(QueryJob job, Instant nextAttemptAt) {
+        Objects.requireNonNull(job, "job");
+        Objects.requireNonNull(nextAttemptAt, "nextAttemptAt");
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        QueryJob current = jobs.get(identity);
+        if (current != null && (current.status() == QueryStatus.SUBMITTED || current.status() == QueryStatus.RUNNING)) {
+            reconciliationAfter.put(identity, nextAttemptAt);
+            reconciliationLeases.remove(identity);
+        }
     }
 
     @Override
@@ -238,6 +272,47 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
         return result;
     }
 
+    @Override
+    public synchronized QueryJobTransitionResult claimAndApplyTerminal(
+            UUID queryId,
+            int attempt,
+            UUID terminalEventId,
+            QueryStatus terminalStatus,
+            UUID syntheticRunningEventId,
+            QueryJobStateMachine stateMachine,
+            Instant updatedAt) {
+        Objects.requireNonNull(queryId, "queryId");
+        Objects.requireNonNull(terminalEventId, "terminalEventId");
+        Objects.requireNonNull(terminalStatus, "terminalStatus");
+        Objects.requireNonNull(syntheticRunningEventId, "syntheticRunningEventId");
+        Objects.requireNonNull(stateMachine, "stateMachine");
+        Objects.requireNonNull(updatedAt, "updatedAt");
+        QueryJobIdentity jobIdentity = new QueryJobIdentity(queryId, attempt);
+        QueryJob current = find(queryId, attempt);
+        QueryJobEventIdentity terminalIdentity = new QueryJobEventIdentity(queryId, attempt, terminalEventId);
+        if (events.containsKey(terminalIdentity) || current.status().isTerminal()) {
+            return new QueryJobTransitionResult(current, false);
+        }
+
+        QueryJob running = current;
+        QueryJobEventIdentity runningIdentity = new QueryJobEventIdentity(queryId, attempt, syntheticRunningEventId);
+        if (current.status() == QueryStatus.SUBMITTED) {
+            QueryStatus runningStatus = stateMachine.transition(QueryStatus.SUBMITTED, QueryStatus.RUNNING);
+            running = current.withStatus(runningStatus, updatedAt);
+        } else if (current.status() != QueryStatus.RUNNING) {
+            throw new InvalidQueryJobTransitionException(
+                    "Query job cannot accept a terminal runtime observation", current.status());
+        }
+        QueryStatus next = stateMachine.transition(QueryStatus.RUNNING, terminalStatus);
+        QueryJob terminal = running.withStatus(next, updatedAt);
+        if (current.status() == QueryStatus.SUBMITTED) {
+            events.put(runningIdentity, new QueryJobTransitionResult(running, true));
+        }
+        events.put(terminalIdentity, new QueryJobTransitionResult(terminal, true));
+        jobs.put(jobIdentity, terminal);
+        return new QueryJobTransitionResult(terminal, true);
+    }
+
     private record QueryJobIdentity(UUID queryId, int attempt) {
         private static QueryJobIdentity from(QueryJob job) {
             return new QueryJobIdentity(job.queryId(), job.attempt());
@@ -255,6 +330,11 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     }
 
     private record QueryJobIdempotencyIdentity(String tenantId, String idempotencyKey) {
+    }
+
+    private static UUID cancellationEventId(QueryJob job) {
+        return UUID.nameUUIDFromBytes((job.queryId() + ":" + job.attempt() + ":CANCELLED")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     private record ClaimedSubmission(QueryJobIdentity jobIdentity, SubmissionIdentity submissionIdentity) {

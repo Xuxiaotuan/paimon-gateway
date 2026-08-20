@@ -48,6 +48,18 @@ public final class QueryRunner {
 
     static void run(LaunchContext launch, TaskDescriptorClient client) throws Exception {
         ObjectMapper json = new ObjectMapper();
+        run(launch, client, descriptor -> {
+            TableEnvironment tableEnvironment = TableEnvironment.create(EnvironmentSettings.inBatchMode());
+            registerCatalog(tableEnvironment, descriptor.catalog(), client.loadCatalogProperties(descriptor));
+            tableEnvironment.useCatalog(descriptor.catalog());
+            tableEnvironment.useDatabase(descriptor.schema());
+            TableResult result = tableEnvironment.executeSql(descriptor.sql());
+            return writeResult(descriptor, result, json);
+        });
+    }
+
+    static void run(LaunchContext launch, TaskDescriptorClient client, QueryExecution execution) throws Exception {
+        client.callback(launch.callbackUrl(), launch.queryId(), launch.attempt(), launch.jobToken(), "RUNNING");
         TaskDescriptorClient.TaskDescriptor descriptor;
         try {
             descriptor = client.fetch(launch.descriptorUrl(), launch.jobToken());
@@ -60,12 +72,7 @@ public final class QueryRunner {
             throw failure;
         }
         try {
-            TableEnvironment tableEnvironment = TableEnvironment.create(EnvironmentSettings.inBatchMode());
-            registerCatalog(tableEnvironment, descriptor.catalog(), client.loadCatalogProperties(descriptor));
-            tableEnvironment.useCatalog(descriptor.catalog());
-            tableEnvironment.useDatabase(descriptor.schema());
-            TableResult result = tableEnvironment.executeSql(descriptor.sql());
-            ResultOutput output = writeResult(descriptor, result, json);
+            ResultOutput output = execution.execute(descriptor);
             client.callback(descriptor, "FINISHED", output.path().toUri(), output.format());
         } catch (Exception failure) {
             try {
@@ -139,5 +146,10 @@ public final class QueryRunner {
             Objects.requireNonNull(path, "path");
             Objects.requireNonNull(format, "format");
         }
+    }
+
+    @FunctionalInterface
+    interface QueryExecution {
+        ResultOutput execute(TaskDescriptorClient.TaskDescriptor descriptor) throws Exception;
     }
 }

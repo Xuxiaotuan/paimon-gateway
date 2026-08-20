@@ -10,12 +10,20 @@ import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
 import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -47,7 +55,7 @@ class FlinkStatusRecoveryTest {
                 "FINISHED"));
         FlinkStatusReconciler reconciler = new FlinkStatusReconciler(new QueryJobTransitionService(
                 store, new QueryJobStateMachine(), CLOCK));
-        FlinkStatusRecovery recovery = new FlinkStatusRecovery(store, gateway, reconciler, 5, 1_000);
+        FlinkStatusRecovery recovery = new FlinkStatusRecovery(store, gateway, reconciler, 5, 1_000, CLOCK);
 
         assertThat(recovery.recover()).isEqualTo(2);
         assertThat(store.find(finished.queryId(), 0).status()).isEqualTo(QueryStatus.FINISHED);
@@ -56,8 +64,56 @@ class FlinkStatusRecoveryTest {
         assertThat(store.find(missing.queryId(), 0).status()).isEqualTo(QueryStatus.SUBMITTED);
         assertThat(store.find(wrongAttempt.queryId(), 0).status()).isEqualTo(QueryStatus.RUNNING);
 
-        FlinkStatusRecovery restarted = new FlinkStatusRecovery(store, gateway, reconciler, 5, 1_000);
+        FlinkStatusRecovery restarted = new FlinkStatusRecovery(store, gateway, reconciler, 5, 1_000, CLOCK);
         assertThat(restarted.recover()).isZero();
+    }
+
+    @Test
+    void missingOldestResourceIsDeferredSoNextBatchReachesTerminalJob() {
+        InMemoryQueryJobTransitionStore store = new InMemoryQueryJobTransitionStore();
+        QueryJob missing = job(QueryStatus.SUBMITTED, "PREVIEW", Instant.parse("2026-08-20T04:54:00Z"));
+        QueryJob terminal = job(QueryStatus.RUNNING, "PREVIEW", Instant.parse("2026-08-20T04:55:00Z"));
+        store.save(missing);
+        store.save(terminal);
+        RecordingGateway gateway = new RecordingGateway();
+        gateway.resources.put(identity(terminal), resource(terminal, "FINISHED"));
+        FlinkStatusRecovery recovery = new FlinkStatusRecovery(
+                store, gateway, reconciler(store, CLOCK), 1, 1_000, CLOCK);
+
+        assertThat(recovery.recover()).isZero();
+        assertThat(recovery.recover()).isOne();
+
+        assertThat(store.find(missing.queryId(), 0).status()).isEqualTo(QueryStatus.SUBMITTED);
+        assertThat(store.find(terminal.queryId(), 0).status()).isEqualTo(QueryStatus.FINISHED);
+    }
+
+    @Test
+    void startupAndScheduledRecoveryAreSingleFlightAndReleaseAfterItemFailure() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-08-20T05:00:00Z"));
+        InMemoryQueryJobTransitionStore store = new InMemoryQueryJobTransitionStore();
+        QueryJob job = job(QueryStatus.RUNNING, "PREVIEW");
+        store.save(job);
+        BlockingGateway gateway = new BlockingGateway();
+        FlinkStatusRecovery recovery = new FlinkStatusRecovery(
+                store, gateway, reconciler(store, clock), 1, 1_000, clock);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> startup = executor.submit(recovery::recoverAtStartup);
+            assertThat(gateway.entered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            recovery.recoverScheduled();
+            assertThat(gateway.calls).hasValue(1);
+            gateway.release.countDown();
+            startup.get(5, TimeUnit.SECONDS);
+
+            clock.advance(Duration.ofSeconds(1));
+            assertThat(recovery.recover()).isZero();
+            assertThat(gateway.calls).hasValue(2);
+        } finally {
+            gateway.release.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     @Test
@@ -67,21 +123,29 @@ class FlinkStatusRecoveryTest {
         FlinkStatusReconciler reconciler = new FlinkStatusReconciler(new QueryJobTransitionService(
                 store, new QueryJobStateMachine(), CLOCK));
 
-        assertThatThrownBy(() -> new FlinkStatusRecovery(store, gateway, reconciler, 0, 1_000))
+        assertThatThrownBy(() -> new FlinkStatusRecovery(store, gateway, reconciler, 0, 1_000, CLOCK))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("batchSize");
-        assertThatThrownBy(() -> new FlinkStatusRecovery(store, gateway, reconciler, 501, 1_000))
+        assertThatThrownBy(() -> new FlinkStatusRecovery(store, gateway, reconciler, 501, 1_000, CLOCK))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("batchSize");
-        assertThatThrownBy(() -> new FlinkStatusRecovery(store, gateway, reconciler, 100, 999))
+        assertThatThrownBy(() -> new FlinkStatusRecovery(store, gateway, reconciler, 100, 999, CLOCK))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("interval");
     }
 
     private static QueryJob job(QueryStatus status, String intent) {
-        Instant createdAt = Instant.parse("2026-08-20T04:55:00Z");
+        return job(status, intent, Instant.parse("2026-08-20T04:55:00Z"));
+    }
+
+    private static QueryJob job(QueryStatus status, String intent, Instant createdAt) {
         return new QueryJob(UUID.randomUUID(), 0, status, intent, "requester", "tenant", "{}",
                 "sales", "reporting", "SELECT id FROM orders", null, createdAt, createdAt);
+    }
+
+    private static FlinkStatusReconciler reconciler(InMemoryQueryJobTransitionStore store, Clock clock) {
+        return new FlinkStatusReconciler(new QueryJobTransitionService(
+                store, new QueryJobStateMachine(), clock));
     }
 
     private static GenericKubernetesResource resource(QueryJob job, String state) {
@@ -122,6 +186,62 @@ class FlinkStatusRecoveryTest {
                 throw failure;
             }
             return Optional.ofNullable(resources.get(identity(job)));
+        }
+    }
+
+    private static final class BlockingGateway implements FlinkJobGateway {
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final AtomicInteger calls = new AtomicInteger();
+
+        @Override
+        public void submit(QueryJob job, String resultPath, String jobToken) {
+        }
+
+        @Override
+        public void cancel(QueryJob job) {
+        }
+
+        @Override
+        public Optional<GenericKubernetesResource> resource(QueryJob job) {
+            calls.incrementAndGet();
+            entered.countDown();
+            try {
+                if (!release.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Timed out waiting to release recovery read");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Recovery read interrupted", interrupted);
+            }
+            throw new IllegalStateException("simulated Kubernetes read failure");
+        }
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant now;
+
+        private MutableClock(Instant now) {
+            this.now = now;
+        }
+
+        private void advance(Duration duration) {
+            now = now.plus(duration);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return now;
         }
     }
 }

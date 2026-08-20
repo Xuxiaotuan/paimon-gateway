@@ -121,7 +121,7 @@ class QueryControllerMvcTest {
     }
 
     @Test
-    void outOfOrderCallbackReturnsConflictAndCanBeRetriedAfterMissingEvent() throws Exception {
+    void terminalCallbackBridgesMissingRunningEventAtomically() throws Exception {
         String queryId = queryId(submit(
                 "request-key-out-of-order",
                 "{\"intent\":\"PREVIEW\",\"catalog\":\"sales\",\"schema\":\"reporting\","
@@ -130,13 +130,11 @@ class QueryControllerMvcTest {
         UUID finishedEvent = UUID.randomUUID();
 
         postCallback(queryId, finishedEvent, "FINISHED", token)
-                .andExpect(status().isConflict());
-        postCallback(queryId, UUID.randomUUID(), "RUNNING", token)
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.applied").value(true));
         postCallback(queryId, finishedEvent, "FINISHED", token)
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.applied").value(true));
+                .andExpect(jsonPath("$.applied").value(false));
         postCallback(queryId, UUID.randomUUID(), "RUNNING", token)
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.applied").value(false));

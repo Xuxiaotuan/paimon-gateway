@@ -3,6 +3,7 @@ package com.company.paimon.gateway.job;
 import com.company.paimon.gateway.audit.QueryAuditService;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.result.JdbcQueryResultRepository;
+import com.company.paimon.gateway.result.QueryResultRepository;
 import com.company.paimon.gateway.result.ResultAccessService;
 import com.company.paimon.gateway.result.ResultPathFactory;
 import org.flywaydb.core.Flyway;
@@ -74,7 +75,15 @@ class JdbcQueryJobStoreTest {
     }
 
     @Test
-    void reconcilableJobsAreActiveDeterministicallyOrderedAndBounded() {
+    void v11AddsPersistentReconciliationClaimFields() {
+        JdbcTemplate jdbc = migratedJdbc("v11-schema");
+
+        assertThat(columnNames(jdbc, "QUERY_JOB"))
+                .contains("RECONCILE_AFTER", "RECONCILE_LEASE_UNTIL");
+    }
+
+    @Test
+    void reconciliationClaimsAreActiveDeterministicallyOrderedBoundedAndDeferred() {
         TestDatabase database = migratedDatabase("reconcilable-jobs");
         QueryJobStore store = new JdbcQueryJobStore(database.jdbc(), database.transactions());
         QuerySubmissionService submissions = service(
@@ -84,21 +93,74 @@ class JdbcQueryJobStoreTest {
         QueryJob oldest = submissions.submit(submission("reconcile-oldest", "SELECT 2", "SELECT 2"));
         QueryJob middle = submissions.submit(submission("reconcile-middle", "SELECT 3", "SELECT 3"));
         QueryJob terminal = submissions.submit(submission("reconcile-terminal", "SELECT 4", "SELECT 4"));
-        database.jdbc().update("UPDATE query_job SET status = 'RUNNING', updated_at = ? WHERE query_id = ?",
+        database.jdbc().update("""
+                UPDATE query_job SET status = 'RUNNING', updated_at = ?, reconcile_after = ? WHERE query_id = ?
+                """,
+                java.sql.Timestamp.from(Instant.parse("2026-08-20T03:00:03Z")),
                 java.sql.Timestamp.from(Instant.parse("2026-08-20T03:00:03Z")), newest.queryId());
-        database.jdbc().update("UPDATE query_job SET status = 'SUBMITTED', updated_at = ? WHERE query_id = ?",
+        database.jdbc().update("""
+                UPDATE query_job SET status = 'SUBMITTED', updated_at = ?, reconcile_after = ? WHERE query_id = ?
+                """,
+                java.sql.Timestamp.from(Instant.parse("2026-08-20T03:00:01Z")),
                 java.sql.Timestamp.from(Instant.parse("2026-08-20T03:00:01Z")), oldest.queryId());
-        database.jdbc().update("UPDATE query_job SET status = 'RUNNING', updated_at = ? WHERE query_id = ?",
+        database.jdbc().update("""
+                UPDATE query_job SET status = 'RUNNING', updated_at = ?, reconcile_after = ? WHERE query_id = ?
+                """,
+                java.sql.Timestamp.from(Instant.parse("2026-08-20T03:00:02Z")),
                 java.sql.Timestamp.from(Instant.parse("2026-08-20T03:00:02Z")), middle.queryId());
-        database.jdbc().update("UPDATE query_job SET status = 'FAILED', updated_at = ? WHERE query_id = ?",
+        database.jdbc().update("""
+                UPDATE query_job SET status = 'FAILED', updated_at = ?, reconcile_after = ? WHERE query_id = ?
+                """,
+                java.sql.Timestamp.from(Instant.parse("2026-08-20T03:00:00Z")),
                 java.sql.Timestamp.from(Instant.parse("2026-08-20T03:00:00Z")), terminal.queryId());
+        Instant now = Instant.parse("2026-08-20T03:00:10Z");
+        Instant leaseUntil = now.plusSeconds(30);
 
-        assertThat(store.reconcilable(2)).extracting(QueryJob::queryId)
+        List<QueryJob> first = store.claimReconciliation(now, leaseUntil, 2);
+        assertThat(first).extracting(QueryJob::queryId)
                 .containsExactly(oldest.queryId(), middle.queryId());
-        assertThat(store.reconcilable(500)).extracting(QueryJob::status)
-                .containsOnly(QueryStatus.SUBMITTED, QueryStatus.RUNNING);
-        assertThatThrownBy(() -> store.reconcilable(0)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> store.reconcilable(501)).isInstanceOf(IllegalArgumentException.class);
+        first.forEach(job -> store.deferReconciliation(job, now.plusSeconds(60)));
+        assertThat(store.claimReconciliation(now, leaseUntil, 500)).extracting(QueryJob::queryId)
+                .containsExactly(newest.queryId());
+        assertThatThrownBy(() -> store.claimReconciliation(now, leaseUntil, 0))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store.claimReconciliation(now, leaseUntil, 501))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void concurrentReconciliationClaimsAcrossStoreInstancesDoNotDuplicateJobs() throws Exception {
+        TestDatabase database = migratedDatabase("concurrent-reconciliation-claims");
+        QuerySubmissionService submissions = service(database, new RecordingGateway(), fixedClock());
+        for (int index = 0; index < 4; index++) {
+            submissions.submit(submission(
+                    "reconciliation-claim-" + index, "SELECT " + index, "SELECT " + index));
+        }
+        QueryJobStore firstStore = new JdbcQueryJobStore(database.jdbc(), database.transactions());
+        QueryJobStore secondStore = new JdbcQueryJobStore(database.jdbc(), database.transactions());
+        Instant now = Instant.parse("2026-08-20T03:00:01Z");
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<List<QueryJob>> first = executor.submit(
+                    () -> claimAfterBarrier(firstStore, now, ready, start));
+            Future<List<QueryJob>> second = executor.submit(
+                    () -> claimAfterBarrier(secondStore, now, ready, start));
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+
+            List<UUID> firstIds = first.get(5, TimeUnit.SECONDS).stream().map(QueryJob::queryId).toList();
+            List<UUID> secondIds = second.get(5, TimeUnit.SECONDS).stream().map(QueryJob::queryId).toList();
+            assertThat(firstIds).hasSizeLessThanOrEqualTo(2);
+            assertThat(secondIds).hasSizeLessThanOrEqualTo(2);
+            assertThat(Collections.disjoint(firstIds, secondIds)).isTrue();
+            assertThat(firstIds.size() + secondIds.size()).isBetween(1, 4);
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     @Test
@@ -241,6 +303,144 @@ class JdbcQueryJobStoreTest {
         assertThat(restartedGateway.jobs).singleElement().isEqualTo(job);
         assertThat(database.jdbc().queryForObject(
                 "SELECT dispatch_state FROM query_dispatch_outbox", String.class)).isEqualTo("DISPATCHED");
+    }
+
+    @Test
+    void cancellationClaimCommitsTerminalStateAndPendingCleanupBeforeExternalCleanup() {
+        TestDatabase database = migratedDatabase("cancel-before-running");
+        Clock clock = fixedClock();
+        List<Object> observedAtCleanup = new ArrayList<>();
+        FlinkJobGateway gateway = new RecordingGateway() {
+            @Override
+            public void cancel(QueryJob job) {
+                observedAtCleanup.add(database.jdbc().queryForObject(
+                        "SELECT status FROM query_job WHERE query_id = ? AND attempt = ?",
+                        String.class, job.queryId(), job.attempt()));
+                observedAtCleanup.add(dispatchState(database.jdbc(), job.queryId()));
+                observedAtCleanup.add(database.jdbc().queryForObject("""
+                        SELECT COUNT(*) FROM query_job_transition_event
+                        WHERE query_id = ? AND attempt = ?
+                          AND from_status = 'SUBMITTED' AND to_status = 'CANCELLED'
+                        """, Integer.class, job.queryId(), job.attempt()));
+            }
+        };
+        QuerySubmissionService submissions = service(database, gateway, clock);
+        QueryJob submitted = submissions.submit(
+                submission("cancel-before-running", "SELECT id FROM orders", "SELECT 12"));
+
+        lifecycle(database, submissions, gateway, clock).cancel(
+                submitted.queryId(), submitted.attempt(),
+                new TrustedRequestContext("tenant-a", "requester-a"));
+
+        assertThat(observedAtCleanup).containsExactly("CANCELLED", "CANCEL_PENDING", 1);
+        assertThat(database.jdbc().queryForObject(
+                "SELECT status FROM query_job WHERE query_id = ?", String.class, submitted.queryId()))
+                .isEqualTo("CANCELLED");
+        assertThat(dispatchState(database.jdbc(), submitted.queryId())).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    void cancellationCleanupFailureIsRetriedInFullAfterRestartWhileStatusRemainsTerminal() {
+        TestDatabase database = migratedDatabase("cancel-cleanup-restart");
+        MutableClock clock = new MutableClock(Instant.parse("2026-08-20T03:00:00Z"));
+        ResultPathFactory paths = new ResultPathFactory(resultRoot.toUri());
+        QueryResultRepository results = spy(new JdbcQueryResultRepository(database.jdbc()));
+        AtomicInteger revokeAttempts = new AtomicInteger();
+        doAnswer(invocation -> {
+            if (revokeAttempts.getAndIncrement() == 0) {
+                throw new IllegalStateException("result revocation unavailable");
+            }
+            return invocation.callRealMethod();
+        }).when(results).revoke(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyInt(),
+                org.mockito.ArgumentMatchers.any());
+        ResultAccessService access = new ResultAccessService(
+                paths, results, clock, Duration.ofMinutes(5), "result-signing-secret",
+                URI.create("http://gateway.test/api/query-results/download"));
+        CountingCancellationGateway gateway = new CountingCancellationGateway();
+        QueryAuditService audit = new QueryAuditService(database.jdbc(), clock);
+        QuerySubmissionService submissions = new QuerySubmissionService(
+                new JdbcQueryJobStore(database.jdbc(), database.transactions()), gateway, paths,
+                new JobTokenService("durable-job-token-secret"), clock,
+                RuntimeDescriptorSettings.defaults(), access, audit);
+        QueryJob submitted = submissions.submit(
+                submission("cancel-cleanup-restart", "SELECT id FROM orders", "SELECT 13"));
+
+        assertThatThrownBy(() -> new QueryLifecycleService(
+                submissions, new QueryCleanupService(paths, access, gateway), access, audit).cancel(
+                submitted.queryId(), submitted.attempt(),
+                new TrustedRequestContext("tenant-a", "requester-a")))
+                .isInstanceOf(QueryCleanupService.CancellationException.class)
+                .hasRootCauseMessage("result revocation unavailable");
+        assertThat(database.jdbc().queryForObject(
+                "SELECT status FROM query_job WHERE query_id = ?", String.class, submitted.queryId()))
+                .isEqualTo("CANCELLED");
+        assertThat(dispatchState(database.jdbc(), submitted.queryId())).isEqualTo("CANCEL_PENDING");
+        QueryJobTransitionResult staleFinished = submissions.applyCallback(new QueryCallback(
+                submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.FINISHED,
+                submissions.jobToken(submitted)));
+        assertThat(staleFinished.applied()).isFalse();
+        assertThat(staleFinished.job().status()).isEqualTo(QueryStatus.CANCELLED);
+
+        clock.advance(Duration.ofSeconds(5));
+        QuerySubmissionService restarted = new QuerySubmissionService(
+                new JdbcQueryJobStore(database.jdbc(), database.transactions()), gateway, paths,
+                new JobTokenService("durable-job-token-secret"), clock,
+                RuntimeDescriptorSettings.defaults(), access, audit);
+        assertThat(restarted.recoverPendingCancellations(10)).isOne();
+
+        assertThat(revokeAttempts).hasValue(2);
+        assertThat(gateway.cancellations).hasValue(1);
+        assertThat(dispatchState(database.jdbc(), submitted.queryId())).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    void terminalObservationRollsBackSyntheticRunningWhenTerminalEventCannotCommit() {
+        TestDatabase database = migratedDatabase("atomic-terminal-bridge");
+        QuerySubmissionService submissions = service(database, new RecordingGateway(), fixedClock());
+        QueryJob submitted = submissions.submit(
+                submission("atomic-terminal-bridge", "SELECT id FROM orders", "SELECT 14"));
+        database.jdbc().execute("""
+                ALTER TABLE query_job_transition_event
+                ADD CONSTRAINT ck_test_reject_finished CHECK (to_status <> 'FINISHED')
+                """);
+
+        assertThatThrownBy(() -> submissions.applyCallback(new QueryCallback(
+                submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.FINISHED,
+                submissions.jobToken(submitted))))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+
+        assertThat(database.jdbc().queryForObject(
+                "SELECT status FROM query_job WHERE query_id = ?", String.class, submitted.queryId()))
+                .isEqualTo("SUBMITTED");
+        assertThat(database.jdbc().queryForObject("""
+                SELECT COUNT(*) FROM query_job_transition_event
+                WHERE query_id = ? AND from_status = 'SUBMITTED' AND to_status = 'RUNNING'
+                """, Integer.class, submitted.queryId())).isZero();
+    }
+
+    @Test
+    void terminalObservationPersistsSyntheticRunningAndTerminalEventsTogether() {
+        TestDatabase database = migratedDatabase("successful-terminal-bridge");
+        QuerySubmissionService submissions = service(database, new RecordingGateway(), fixedClock());
+        QueryJob submitted = submissions.submit(
+                submission("successful-terminal-bridge", "SELECT id FROM orders", "SELECT 14"));
+
+        QueryJobTransitionResult result = submissions.applyCallback(new QueryCallback(
+                submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.FINISHED,
+                submissions.jobToken(submitted)));
+
+        assertThat(result.applied()).isTrue();
+        assertThat(database.jdbc().queryForObject(
+                "SELECT status FROM query_job WHERE query_id = ?", String.class, submitted.queryId()))
+                .isEqualTo("FINISHED");
+        assertThat(database.jdbc().queryForObject("""
+                SELECT COUNT(*) FROM query_job_transition_event
+                WHERE query_id = ? AND from_status = 'SUBMITTED' AND to_status = 'RUNNING'
+                """, Integer.class, submitted.queryId())).isOne();
+        assertThat(database.jdbc().queryForObject("""
+                SELECT COUNT(*) FROM query_job_transition_event
+                WHERE query_id = ? AND from_status = 'RUNNING' AND to_status = 'FINISHED'
+                """, Integer.class, submitted.queryId())).isOne();
     }
 
     @Test
@@ -436,7 +636,9 @@ class JdbcQueryJobStoreTest {
 
         QueryLifecycleService pendingLifecycle = lifecycle(database, pendingSubmissions, failingGateway, clock);
         pendingLifecycle.cancel(pendingId, 0, new TrustedRequestContext("tenant-a", "requester-a"));
-        pendingLifecycle.cancel(pendingId, 0, new TrustedRequestContext("tenant-a", "requester-a"));
+        assertThatThrownBy(() -> pendingLifecycle.cancel(
+                pendingId, 0, new TrustedRequestContext("tenant-a", "requester-a")))
+                .isInstanceOf(QueryLifecycleService.CancellationConflictException.class);
         assertThat(dispatchState(database.jdbc(), pendingId)).isEqualTo("CANCELLED");
 
         RecordingGateway restartedGateway = new RecordingGateway();
@@ -451,8 +653,9 @@ class JdbcQueryJobStoreTest {
                 database, dispatchedSubmissions, dispatchedGateway, clock);
         dispatchedLifecycle.cancel(
                 dispatched.queryId(), 0, new TrustedRequestContext("tenant-a", "requester-a"));
-        dispatchedLifecycle.cancel(
-                dispatched.queryId(), 0, new TrustedRequestContext("tenant-a", "requester-a"));
+        assertThatThrownBy(() -> dispatchedLifecycle.cancel(
+                dispatched.queryId(), 0, new TrustedRequestContext("tenant-a", "requester-a")))
+                .isInstanceOf(QueryLifecycleService.CancellationConflictException.class);
 
         assertThat(dispatchState(database.jdbc(), dispatched.queryId())).isEqualTo("CANCELLED");
     }
@@ -749,6 +952,18 @@ class JdbcQueryJobStoreTest {
         } catch (RuntimeException failure) {
             return failure;
         }
+    }
+
+    private static List<QueryJob> claimAfterBarrier(
+            QueryJobStore store,
+            Instant now,
+            CountDownLatch ready,
+            CountDownLatch start) throws InterruptedException {
+        ready.countDown();
+        if (!start.await(5, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("Timed out waiting for reconciliation claim");
+        }
+        return store.claimReconciliation(now, now.plusSeconds(30), 2);
     }
 
     private record TestDatabase(JdbcTemplate jdbc, DataSourceTransactionManager transactions) {

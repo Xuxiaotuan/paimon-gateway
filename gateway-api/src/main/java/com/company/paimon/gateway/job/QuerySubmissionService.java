@@ -23,6 +23,7 @@ public final class QuerySubmissionService {
     private static final Duration DISPATCH_RETRY_DELAY = Duration.ofSeconds(5);
 
     private final QueryJobStore store;
+    private final QueryJobStateMachine stateMachine;
     private final QueryJobTransitionService transitions;
     private final FlinkJobGateway flinkJobGateway;
     private final ResultPathFactory resultPaths;
@@ -50,7 +51,8 @@ public final class QuerySubmissionService {
             Clock clock,
             RuntimeDescriptorSettings runtimeDescriptorSettings) {
         this.store = Objects.requireNonNull(store, "store");
-        this.transitions = new QueryJobTransitionService(store, new QueryJobStateMachine(), clock);
+        this.stateMachine = new QueryJobStateMachine();
+        this.transitions = new QueryJobTransitionService(store, stateMachine, clock);
         this.flinkJobGateway = Objects.requireNonNull(flinkJobGateway, "flinkJobGateway");
         this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
         this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
@@ -72,7 +74,8 @@ public final class QuerySubmissionService {
             RuntimeDescriptorSettings runtimeDescriptorSettings,
             ResultAccessService resultAccess) {
         this.store = Objects.requireNonNull(store, "store");
-        this.transitions = new QueryJobTransitionService(store, new QueryJobStateMachine(), clock);
+        this.stateMachine = new QueryJobStateMachine();
+        this.transitions = new QueryJobTransitionService(store, stateMachine, clock);
         this.flinkJobGateway = Objects.requireNonNull(flinkJobGateway, "flinkJobGateway");
         this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
         this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
@@ -95,7 +98,8 @@ public final class QuerySubmissionService {
             ResultAccessService resultAccess,
             QueryAuditService audit) {
         this.store = Objects.requireNonNull(store, "store");
-        this.transitions = new QueryJobTransitionService(store, new QueryJobStateMachine(), clock);
+        this.stateMachine = new QueryJobStateMachine();
+        this.transitions = new QueryJobTransitionService(store, stateMachine, clock);
         this.flinkJobGateway = Objects.requireNonNull(flinkJobGateway, "flinkJobGateway");
         this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
         this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
@@ -167,8 +171,11 @@ public final class QuerySubmissionService {
         if (!jobTokens.verifies(job, callback.jobToken())) {
             throw new SecurityException("Invalid job token");
         }
-        QueryJobTransitionResult result = transitions.transition(new QueryJobTransition(
-                callback.queryId(), callback.attempt(), callback.eventId(), job.status(), callback.status()));
+        QueryJobTransitionResult result = isRuntimeTerminal(callback.status())
+                ? transitions.transitionTerminal(
+                        callback.queryId(), callback.attempt(), callback.eventId(), callback.status())
+                : transitions.transition(new QueryJobTransition(
+                        callback.queryId(), callback.attempt(), callback.eventId(), job.status(), callback.status()));
         callbackAudit.record(result.job(), callback, result.applied());
         if (callback.status() == QueryStatus.FINISHED && callback.resultPath() != null) {
             if (resultAccess == null) {
@@ -177,6 +184,13 @@ public final class QuerySubmissionService {
             resultAccess.recordCompleted(result.job(), callback.resultPath(), callback.resultFormat());
         }
         return result;
+    }
+
+    private static boolean isRuntimeTerminal(QueryStatus status) {
+        return status == QueryStatus.FINISHED
+                || status == QueryStatus.FAILED
+                || status == QueryStatus.CANCELLED
+                || status == QueryStatus.TIMEOUT;
     }
 
     public String jobToken(QueryJob job) {
@@ -204,7 +218,18 @@ public final class QuerySubmissionService {
     }
 
     public QueryJobStore.CancellationClaimResult claimCancellation(QueryJob job) {
-        return store.claimCancellation(Objects.requireNonNull(job, "job"), clock.instant());
+        return store.claimCancellation(
+                Objects.requireNonNull(job, "job"), stateMachine, clock.instant());
+    }
+
+    void completeCancellation(QueryJob job) {
+        store.completeCancellation(Objects.requireNonNull(job, "job"), clock.instant());
+    }
+
+    void releaseCancellation(QueryJob job) {
+        Instant failedAt = clock.instant();
+        store.releaseCancellation(
+                Objects.requireNonNull(job, "job"), failedAt, failedAt.plus(DISPATCH_RETRY_DELAY));
     }
 
     public RuntimeDescriptor runtimeDescriptor(UUID queryId, int attempt, String jobToken) {
@@ -255,7 +280,11 @@ public final class QuerySubmissionService {
 
     private void compensateCancellation(QueryJob job) {
         try {
-            flinkJobGateway.cancel(job);
+            if (resultAccess == null) {
+                flinkJobGateway.cancel(job);
+            } else {
+                new QueryCleanupService(resultPaths, resultAccess, flinkJobGateway).cancel(job);
+            }
             store.completeCancellation(job, clock.instant());
         } catch (RuntimeException failure) {
             Instant failedAt = clock.instant();

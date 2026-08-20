@@ -80,7 +80,7 @@ class QueryJobTransitionServiceTest {
         service.transition(transition(running, RUNNING, FINISHED));
 
         QueryJobStore.CancellationClaimResult claim = store.claimCancellation(
-                running, Instant.parse("2026-08-15T02:46:00Z"));
+                running, new QueryJobStateMachine(), Instant.parse("2026-08-15T02:46:00Z"));
 
         assertThat(claim).isEqualTo(QueryJobStore.CancellationClaimResult.TERMINAL);
         assertThat(store.find(running.queryId(), running.attempt()).status()).isEqualTo(FINISHED);

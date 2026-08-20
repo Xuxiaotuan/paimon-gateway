@@ -40,6 +40,7 @@ class QueryJobStateMachineTest {
         assertThat(machine.canTransition(CREATED, ANALYZING)).isTrue();
         assertThat(machine.canTransition(ANALYZING, REJECTED)).isTrue();
         assertThat(machine.canTransition(SUBMITTED, RUNNING)).isTrue();
+        assertThat(machine.canTransition(SUBMITTED, CANCELLED)).isTrue();
         assertThat(machine.canTransition(RUNNING, FINISHED)).isTrue();
         assertThat(machine.canTransition(RUNNING, FAILED)).isTrue();
         assertThat(machine.canTransition(RUNNING, CANCELLED)).isTrue();

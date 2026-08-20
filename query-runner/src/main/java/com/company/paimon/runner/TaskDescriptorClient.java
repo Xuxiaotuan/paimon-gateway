@@ -59,17 +59,14 @@ public final class TaskDescriptorClient {
     public void callback(
             URI callbackUrl, UUID queryId, int attempt, String jobToken, String status)
             throws IOException, InterruptedException {
-        if (!"FINISHED".equals(status) && !"FAILED".equals(status)) {
-            throw new IllegalArgumentException("status must be FINISHED or FAILED");
-        }
         callback(callbackUrl, queryId, attempt, jobToken, status, null, null);
     }
 
     private void callback(
             URI callbackUrl, UUID queryId, int attempt, String jobToken, String status,
             URI resultPath, String resultFormat) throws IOException, InterruptedException {
-        if (!"FINISHED".equals(status) && !"FAILED".equals(status)) {
-            throw new IllegalArgumentException("status must be FINISHED or FAILED");
+        if (!"RUNNING".equals(status) && !"FINISHED".equals(status) && !"FAILED".equals(status)) {
+            throw new IllegalArgumentException("status must be RUNNING, FINISHED or FAILED");
         }
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("queryId", Objects.requireNonNull(queryId, "queryId"));

@@ -36,7 +36,7 @@ public final class QueryJobStateMachine {
         Map<QueryStatus, Set<QueryStatus>> transitions = new EnumMap<>(QueryStatus.class);
         transitions.put(CREATED, EnumSet.of(ANALYZING));
         transitions.put(ANALYZING, EnumSet.of(REJECTED, SUBMITTED));
-        transitions.put(SUBMITTED, EnumSet.of(RUNNING));
+        transitions.put(SUBMITTED, EnumSet.of(RUNNING, CANCELLED));
         transitions.put(RUNNING, EnumSet.of(FINISHED, FAILED, CANCELLED, TIMEOUT));
         transitions.put(FINISHED, EnumSet.of(CLEANED));
         transitions.put(FAILED, EnumSet.of(CLEANED));

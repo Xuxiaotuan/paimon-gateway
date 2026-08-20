@@ -10,5 +10,12 @@ public enum QueryStatus {
     FAILED,
     CANCELLED,
     TIMEOUT,
-    CLEANED
+    CLEANED;
+
+    public boolean isTerminal() {
+        return switch (this) {
+            case REJECTED, FINISHED, FAILED, CANCELLED, TIMEOUT, CLEANED -> true;
+            default -> false;
+        };
+    }
 }

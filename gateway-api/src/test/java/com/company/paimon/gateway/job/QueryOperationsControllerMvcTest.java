@@ -2,6 +2,7 @@ package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.GatewayApplication;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
+import com.company.paimon.gateway.result.QueryResultRepository;
 import com.company.paimon.gateway.result.ResultPathFactory;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -11,11 +12,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.MockedStatic;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
@@ -39,6 +42,15 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -82,6 +94,9 @@ class QueryOperationsControllerMvcTest {
 
     @Autowired
     private Clock clock;
+
+    @SpyBean
+    private QueryResultRepository resultRepository;
 
     @Autowired
     private RecordingFlinkJobGateway flink;
@@ -155,6 +170,32 @@ class QueryOperationsControllerMvcTest {
                 400, "BAD_REQUEST");
         assertError(get("/api/queries").param("limit", "not-a-number")
                 .header(HttpHeaders.AUTHORIZATION, bearer), 400, "BAD_REQUEST");
+    }
+
+    @Test
+    void fiveHundredItemListUsesNoPerItemResultLookupOrSharedFileStatAndIssuesNoTokens() throws Exception {
+        Instant now = clock.instant();
+        for (int index = 0; index < 500; index++) {
+            UUID queryId = insertJob(UUID.randomUUID(), QueryStatus.FINISHED, "EXPORT",
+                    "tenant-a", "owner-a", now.minusMillis(index));
+            insertResult(queryId, output(queryId, false), now.plusSeconds(60));
+        }
+        clearInvocations(resultRepository);
+
+        JsonNode response;
+        try (MockedStatic<Files> fileStats = mockStatic(Files.class, CALLS_REAL_METHODS)) {
+            response = body(mvc.perform(get("/api/queries").param("limit", "500")
+                            .header(HttpHeaders.AUTHORIZATION, bearer()))
+                    .andExpect(status().isOk())
+                    .andReturn());
+            fileStats.verifyNoInteractions();
+        }
+
+        verify(resultRepository, never()).findCurrent(any(UUID.class), anyInt(), any(Instant.class));
+        verify(resultRepository, times(1)).findCurrent(anySet(), any(Instant.class));
+        assertThat(response).hasSize(500).allSatisfy(item ->
+                assertThat(item.path("downloadable").asBoolean()).isTrue());
+        assertSanitized(response.toString());
     }
 
     @Test

@@ -208,16 +208,23 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     }
 
     @Override
-    public void cancelDispatch(QueryJob job, Instant cancelledAt) {
+    public CancellationClaimResult claimCancellation(QueryJob job, Instant cancelledAt) {
         Objects.requireNonNull(job, "job");
         Objects.requireNonNull(cancelledAt, "cancelledAt");
-        jdbc.update("""
-                        UPDATE query_dispatch_outbox
-                        SET dispatch_state = 'CANCELLED', lease_until = NULL, next_attempt_at = ?, updated_at = ?
-                        WHERE query_id = ? AND attempt = ?
-                          AND dispatch_state IN ('PENDING', 'DISPATCHING', 'DISPATCHED')
-                        """,
-                timestamp(cancelledAt), timestamp(cancelledAt), job.queryId(), job.attempt());
+        return transactions.execute(status -> {
+            QueryJob current = lockJob(job.queryId(), job.attempt());
+            if (current.status().isTerminal()) {
+                return CancellationClaimResult.TERMINAL;
+            }
+            jdbc.update("""
+                            UPDATE query_dispatch_outbox
+                            SET dispatch_state = 'CANCELLED', lease_until = NULL, next_attempt_at = ?, updated_at = ?
+                            WHERE query_id = ? AND attempt = ?
+                              AND dispatch_state IN ('PENDING', 'DISPATCHING', 'DISPATCHED')
+                            """,
+                    timestamp(cancelledAt), timestamp(cancelledAt), job.queryId(), job.attempt());
+            return CancellationClaimResult.CLAIMED;
+        });
     }
 
     @Override

@@ -1,22 +1,16 @@
 package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.audit.QueryAuditService;
+import com.company.paimon.gateway.result.QueryResultRepository.ResultKey;
 import com.company.paimon.gateway.result.ResultAccessService;
 
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 public final class QueryLifecycleService {
-
-    private static final Set<QueryStatus> TERMINAL_STATUSES = Set.of(
-            QueryStatus.REJECTED,
-            QueryStatus.FINISHED,
-            QueryStatus.FAILED,
-            QueryStatus.CANCELLED,
-            QueryStatus.TIMEOUT,
-            QueryStatus.CLEANED);
 
     private final QuerySubmissionService submissions;
     private final QueryCleanupService cleanup;
@@ -70,7 +64,13 @@ public final class QueryLifecycleService {
         if (limit <= 0 || limit > 500) {
             throw new IllegalArgumentException("limit must be between 1 and 500");
         }
-        return submissions.listOwned(context, limit).stream().map(this::summary).toList();
+        List<QueryJob> jobs = submissions.listOwned(context, limit);
+        Set<ResultKey> finished = jobs.stream()
+                .filter(job -> job.status() == QueryStatus.FINISHED)
+                .map(QueryLifecycleService::resultKey)
+                .collect(Collectors.toUnmodifiableSet());
+        Set<ResultKey> downloadable = results.downloadableCandidates(finished);
+        return jobs.stream().map(job -> summary(job, downloadable.contains(resultKey(job)))).toList();
     }
 
     public QuerySummary detail(UUID queryId, int attempt, TrustedRequestContext context) {
@@ -84,21 +84,25 @@ public final class QueryLifecycleService {
                 job.attempt(),
                 job.status(),
                 job.updatedAt(),
-                terminal(job.status()),
+                job.status().isTerminal(),
                 downloadable(job),
                 failureCode(job.status()));
     }
 
     public void cancel(UUID queryId, int attempt, TrustedRequestContext context) {
         QueryJob job = submissions.findAuthorized(queryId, attempt, context);
-        if (terminal(job.status())) {
+        if (job.status().isTerminal()) {
             throw new CancellationConflictException();
         }
+        QueryJobStore.CancellationClaimResult claim;
         try {
-            submissions.cancelDispatch(job);
+            claim = submissions.claimCancellation(job);
         } catch (RuntimeException failure) {
             audit.cancelled(job, QueryAuditService.CancellationOutcome.FAILED);
             throw failure;
+        }
+        if (claim == QueryJobStore.CancellationClaimResult.TERMINAL) {
+            throw new CancellationConflictException();
         }
         try {
             cleanup.cancel(job);
@@ -121,6 +125,10 @@ public final class QueryLifecycleService {
     }
 
     private QuerySummary summary(QueryJob job) {
+        return summary(job, downloadable(job));
+    }
+
+    private QuerySummary summary(QueryJob job, boolean downloadable) {
         return new QuerySummary(
                 job.queryId(),
                 job.attempt(),
@@ -131,8 +139,8 @@ public final class QueryLifecycleService {
                 job.exportFormat(),
                 job.createdAt(),
                 job.updatedAt(),
-                terminal(job.status()),
-                downloadable(job),
+                job.status().isTerminal(),
+                downloadable,
                 failureCode(job.status()));
     }
 
@@ -140,8 +148,8 @@ public final class QueryLifecycleService {
         return job.status() == QueryStatus.FINISHED && results.isDownloadable(job.queryId(), job.attempt());
     }
 
-    private static boolean terminal(QueryStatus status) {
-        return TERMINAL_STATUSES.contains(status);
+    private static ResultKey resultKey(QueryJob job) {
+        return new ResultKey(job.queryId(), job.attempt());
     }
 
     private static String failureCode(QueryStatus status) {

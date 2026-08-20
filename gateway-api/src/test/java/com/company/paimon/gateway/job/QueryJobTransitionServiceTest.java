@@ -73,6 +73,19 @@ class QueryJobTransitionServiceTest {
         assertThat(store.find(job.queryId(), job.attempt())).isEqualTo(job);
     }
 
+    @Test
+    void inMemoryCancellationClaimObservesCallbackTerminalStateInsteadOfStaleJob() {
+        QueryJob running = job(RUNNING);
+        store.save(running);
+        service.transition(transition(running, RUNNING, FINISHED));
+
+        QueryJobStore.CancellationClaimResult claim = store.claimCancellation(
+                running, Instant.parse("2026-08-15T02:46:00Z"));
+
+        assertThat(claim).isEqualTo(QueryJobStore.CancellationClaimResult.TERMINAL);
+        assertThat(store.find(running.queryId(), running.attempt()).status()).isEqualTo(FINISHED);
+    }
+
     private QueryJob job(QueryStatus status) {
         Instant createdAt = Instant.parse("2026-08-15T02:40:00Z");
         return new QueryJob(

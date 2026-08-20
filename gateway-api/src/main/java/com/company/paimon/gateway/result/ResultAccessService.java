@@ -20,8 +20,10 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
+import static com.company.paimon.gateway.result.QueryResultRepository.ResultKey;
 import static com.company.paimon.gateway.result.QueryResultRepository.ResultRecord;
 
 /** Validates shared-file outputs and issues revocable, short-lived download grants. */
@@ -139,6 +141,10 @@ public final class ResultAccessService {
                 .map(Path::of)
                 .filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
                 .isPresent();
+    }
+
+    public Set<ResultKey> downloadableCandidates(Set<ResultKey> queries) {
+        return results.findCurrent(Objects.requireNonNull(queries, "queries"), clock.instant());
     }
 
     public record ValidatedDownload(

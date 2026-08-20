@@ -35,6 +35,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 class JdbcQueryJobStoreTest {
 
@@ -232,6 +234,79 @@ class JdbcQueryJobStoreTest {
             assertThat(restartedGateway.jobs).isEmpty();
         } finally {
             gateway.allowCreate.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void callbackWinningCancellationRaceHasOneTerminalOutcomeAndNoCancellationSideEffects() throws Exception {
+        TestDatabase database = migratedDatabase("callback-cancel-race");
+        Clock clock = fixedClock();
+        CountingCancellationGateway gateway = new CountingCancellationGateway();
+        QueryJobStore store = spy(new JdbcQueryJobStore(database.jdbc(), database.transactions()));
+        QuerySubmissionService submissions = service(
+                store, database, gateway, clock, new QueryAuditService(database.jdbc(), clock));
+        QueryJob submitted = submissions.submit(new QuerySubmission(
+                "tenant-a", "requester-a", "EXPORT", "{\"version\":7}", "callback-wins",
+                "sales", "reporting", "SELECT id FROM orders", "CSV", "SELECT 25"));
+        String jobToken = submissions.jobToken(submitted);
+        submissions.applyCallback(new QueryCallback(
+                submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.RUNNING, jobToken));
+
+        CountDownLatch cancellationReadRunning = new CountDownLatch(1);
+        CountDownLatch callbackCommitted = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            QueryJob found = (QueryJob) invocation.callRealMethod();
+            if (Thread.currentThread().getName().equals("callback-winner-cancel")) {
+                cancellationReadRunning.countDown();
+                if (!callbackCommitted.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Timed out waiting for callback commit");
+                }
+            }
+            return found;
+        }).when(store).find(submitted.queryId(), submitted.attempt());
+
+        ExecutorService executor = Executors.newSingleThreadExecutor(
+                task -> new Thread(task, "callback-winner-cancel"));
+        try {
+            Future<Object> cancellation = executor.submit(() -> {
+                try {
+                    lifecycle(database, submissions, gateway, clock).cancel(
+                            submitted.queryId(), submitted.attempt(),
+                            new TrustedRequestContext("tenant-a", "requester-a"));
+                    return "accepted";
+                } catch (RuntimeException failure) {
+                    return failure;
+                }
+            });
+            assertThat(cancellationReadRunning.await(5, TimeUnit.SECONDS)).isTrue();
+
+            ResultPathFactory paths = new ResultPathFactory(resultRoot.toUri());
+            Path output = Path.of(URI.create(paths.resultPath(
+                    submitted.tenantId(), submitted.queryId(), submitted.attempt()))).resolve("data.csv");
+            Files.createDirectories(output.getParent());
+            Files.writeString(output, "id\n25\n");
+            submissions.applyCallback(new QueryCallback(
+                    submitted.queryId(), submitted.attempt(), UUID.randomUUID(), QueryStatus.FINISHED,
+                    jobToken, output.toUri(), "CSV"));
+            callbackCommitted.countDown();
+
+            assertThat(cancellation.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(QueryLifecycleService.CancellationConflictException.class);
+            assertThat(store.find(submitted.queryId(), submitted.attempt()).status()).isEqualTo(QueryStatus.FINISHED);
+            assertThat(dispatchState(database.jdbc(), submitted.queryId())).isEqualTo("DISPATCHED");
+            assertThat(gateway.cancellations.get()).isZero();
+            assertThat(output).exists();
+            assertThat(database.jdbc().queryForObject(
+                    "SELECT COUNT(*) FROM query_result_revocation WHERE query_id = ? AND attempt = ?",
+                    Integer.class, submitted.queryId(), submitted.attempt())).isZero();
+            assertThat(database.jdbc().queryForObject("""
+                    SELECT COUNT(*) FROM query_audit_event
+                    WHERE query_id = ? AND attempt = ? AND event_type = 'QUERY_CANCELLED'
+                    """, Integer.class, submitted.queryId(), submitted.attempt())).isZero();
+        } finally {
+            callbackCommitted.countDown();
             executor.shutdownNow();
             assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
         }
@@ -546,9 +621,23 @@ class JdbcQueryJobStoreTest {
 
     private QuerySubmissionService service(
             TestDatabase database, FlinkJobGateway gateway, Clock clock, QueryAuditService audit) {
+        return service(
+                new JdbcQueryJobStore(database.jdbc(), database.transactions()),
+                database,
+                gateway,
+                clock,
+                audit);
+    }
+
+    private QuerySubmissionService service(
+            QueryJobStore store,
+            TestDatabase database,
+            FlinkJobGateway gateway,
+            Clock clock,
+            QueryAuditService audit) {
         ResultPathFactory paths = new ResultPathFactory(resultRoot.toUri());
         return new QuerySubmissionService(
-                new JdbcQueryJobStore(database.jdbc(), database.transactions()),
+                store,
                 gateway,
                 paths,
                 new JobTokenService("durable-job-token-secret"),

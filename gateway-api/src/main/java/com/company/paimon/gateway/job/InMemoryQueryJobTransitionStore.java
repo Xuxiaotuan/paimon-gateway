@@ -116,14 +116,18 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     }
 
     @Override
-    public synchronized void cancelDispatch(QueryJob job, Instant cancelledAt) {
+    public synchronized CancellationClaimResult claimCancellation(QueryJob job, Instant cancelledAt) {
         QueryJobIdentity identity = QueryJobIdentity.from(job);
+        if (find(job.queryId(), job.attempt()).status().isTerminal()) {
+            return CancellationClaimResult.TERMINAL;
+        }
         DispatchState state = dispatches.get(identity);
         if (state == null || state == DispatchState.CANCELLED
                 || state == DispatchState.CANCEL_PENDING || state == DispatchState.CANCELLING) {
-            return;
+            return CancellationClaimResult.CLAIMED;
         }
         dispatches.put(identity, DispatchState.CANCELLED);
+        return CancellationClaimResult.CLAIMED;
     }
 
     @Override

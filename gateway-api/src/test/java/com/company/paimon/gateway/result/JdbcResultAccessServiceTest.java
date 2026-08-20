@@ -7,6 +7,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import javax.sql.DataSource;
@@ -16,8 +17,10 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneOffset;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -173,6 +176,44 @@ class JdbcResultAccessServiceTest {
                 job.attempt()).toInstant()).isEqualTo(storedCreatedAt);
     }
 
+    @Test
+    void batchCurrentResultLookupUsesOneParameterizedQuery() {
+        UUID active = UUID.randomUUID();
+        UUID expired = UUID.randomUUID();
+        UUID revoked = UUID.randomUUID();
+        UUID missing = UUID.randomUUID();
+        JdbcTemplate setup = new JdbcTemplate(dataSource);
+        insertResult(setup, active, NOW.plusSeconds(60));
+        insertResult(setup, expired, NOW.minusSeconds(1));
+        insertResult(setup, revoked, NOW.plusSeconds(60));
+        setup.update("INSERT INTO query_result_revocation (query_id, attempt, revoked_at) VALUES (?, 0, ?)",
+                revoked, java.sql.Timestamp.from(NOW));
+        CountingJdbcTemplate counting = new CountingJdbcTemplate(dataSource);
+        QueryResultRepository repository = new JdbcQueryResultRepository(counting);
+        Set<QueryResultRepository.ResultKey> requested = Set.of(
+                new QueryResultRepository.ResultKey(active, 0),
+                new QueryResultRepository.ResultKey(expired, 0),
+                new QueryResultRepository.ResultKey(revoked, 0),
+                new QueryResultRepository.ResultKey(missing, 0));
+
+        Set<QueryResultRepository.ResultKey> current = repository.findCurrent(requested, NOW);
+
+        assertThat(current).containsExactly(new QueryResultRepository.ResultKey(active, 0));
+        assertThat(counting.queryCount).isOne();
+        assertThat(counting.lastSql).doesNotContain(
+                active.toString(), expired.toString(), revoked.toString(), missing.toString());
+        assertThat(counting.lastArguments).hasSize(9).contains(active, expired, revoked, missing);
+    }
+
+    @Test
+    void emptyBatchCurrentResultLookupSkipsDatabase() {
+        CountingJdbcTemplate counting = new CountingJdbcTemplate(dataSource);
+        QueryResultRepository repository = new JdbcQueryResultRepository(counting);
+
+        assertThat(repository.findCurrent(Set.of(), NOW)).isEmpty();
+        assertThat(counting.queryCount).isZero();
+    }
+
     private ResultAccessService service() {
         return service(Clock.fixed(NOW, ZoneOffset.UTC));
     }
@@ -195,6 +236,38 @@ class JdbcResultAccessServiceTest {
         return new QueryJob(
                 UUID.randomUUID(), 0, QueryStatus.FINISHED, "EXPORT", "owner-a", "tenant-a", "{}",
                 "sales", "reporting", "SELECT id FROM orders", null, NOW, NOW, "CSV");
+    }
+
+    private static void insertResult(JdbcTemplate jdbc, UUID queryId, Instant expiresAt) {
+        jdbc.update("""
+                        INSERT INTO query_result (
+                            query_id, attempt, tenant_id, requester_id, format, result_uri,
+                            size_bytes, checksum_sha256, expires_at, created_at)
+                        VALUES (?, 0, 'tenant-a', 'owner-a', 'CSV', ?, 1, ?, ?, ?)
+                        """,
+                queryId,
+                "file:///results/" + queryId + "/data.csv",
+                "a".repeat(64),
+                java.sql.Timestamp.from(expiresAt),
+                java.sql.Timestamp.from(NOW));
+    }
+
+    private static final class CountingJdbcTemplate extends JdbcTemplate {
+        private int queryCount;
+        private String lastSql;
+        private Object[] lastArguments;
+
+        private CountingJdbcTemplate(DataSource dataSource) {
+            super(dataSource);
+        }
+
+        @Override
+        public <T> List<T> query(String sql, RowMapper<T> rowMapper, Object... args) {
+            queryCount++;
+            lastSql = sql;
+            lastArguments = args.clone();
+            return super.query(sql, rowMapper, args);
+        }
     }
 
     private static final class MutableClock extends Clock {

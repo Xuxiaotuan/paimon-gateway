@@ -403,6 +403,11 @@ class PaimonRuntimeMetadataServiceTest {
             }
 
             @Override
+            public Set<ResultKey> findCurrent(Set<ResultKey> queries, Instant now) {
+                return results.findCurrent(queries, now);
+            }
+
+            @Override
             public void revoke(UUID queryId, int attempt, Instant revokedAt) {
                 results.revoke(queryId, attempt, revokedAt);
             }

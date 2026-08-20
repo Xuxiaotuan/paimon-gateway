@@ -31,7 +31,7 @@ public interface QueryJobStore extends QueryJobTransitionStore {
 
     void releaseDispatch(QueryJob job, Instant updatedAt, Instant nextAttemptAt);
 
-    void cancelDispatch(QueryJob job, Instant cancelledAt);
+    CancellationClaimResult claimCancellation(QueryJob job, Instant cancelledAt);
 
     boolean claimCancellation(QueryJob job, Instant now, Instant leaseUntil);
 
@@ -42,6 +42,11 @@ public interface QueryJobStore extends QueryJobTransitionStore {
     enum DispatchMarkResult {
         DISPATCHED,
         CANCEL_PENDING
+    }
+
+    enum CancellationClaimResult {
+        CLAIMED,
+        TERMINAL
     }
 
     record SubmissionClaim(QueryJob job, boolean created) {

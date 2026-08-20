@@ -8,9 +8,15 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 public final class JdbcQueryResultRepository implements QueryResultRepository {
 
@@ -66,6 +72,40 @@ public final class JdbcQueryResultRepository implements QueryResultRepository {
                               WHERE v.query_id = r.query_id AND v.attempt = r.attempt)
                         """,
                 (resultSet, rowNumber) -> record(resultSet), queryId, attempt, timestamp(now)).stream().findFirst();
+    }
+
+    @Override
+    public Set<ResultKey> findCurrent(Set<ResultKey> queries, Instant now) {
+        Objects.requireNonNull(queries, "queries");
+        Objects.requireNonNull(now, "now");
+        if (queries.isEmpty()) {
+            return Set.of();
+        }
+        List<ResultKey> ordered = queries.stream()
+                .map(query -> Objects.requireNonNull(query, "query"))
+                .sorted(Comparator.comparing(ResultKey::queryId).thenComparingInt(ResultKey::attempt))
+                .toList();
+        String identities = ordered.stream()
+                .map(query -> "(r.query_id = ? AND r.attempt = ?)")
+                .collect(Collectors.joining(" OR "));
+        List<Object> parameters = new ArrayList<>(1 + ordered.size() * 2);
+        parameters.add(timestamp(now));
+        for (ResultKey query : ordered) {
+            parameters.add(query.queryId());
+            parameters.add(query.attempt());
+        }
+        return new LinkedHashSet<>(jdbc.query("""
+                        SELECT r.query_id, r.attempt
+                        FROM query_result r
+                        WHERE r.expires_at > ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM query_result_revocation v
+                              WHERE v.query_id = r.query_id AND v.attempt = r.attempt)
+                          AND (
+                        """ + identities + ")",
+                (resultSet, rowNumber) -> new ResultKey(
+                        resultSet.getObject("query_id", UUID.class), resultSet.getInt("attempt")),
+                parameters.toArray()));
     }
 
     private Optional<ResultRecord> findStored(UUID queryId, int attempt) {

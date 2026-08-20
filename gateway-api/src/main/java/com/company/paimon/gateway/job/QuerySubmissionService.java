@@ -203,8 +203,8 @@ public final class QuerySubmissionService {
                 Objects.requireNonNull(queryId, "queryId"), attempt, context.tenantId(), context.requesterId());
     }
 
-    public void cancelDispatch(QueryJob job) {
-        store.cancelDispatch(Objects.requireNonNull(job, "job"), clock.instant());
+    public QueryJobStore.CancellationClaimResult claimCancellation(QueryJob job) {
+        return store.claimCancellation(Objects.requireNonNull(job, "job"), clock.instant());
     }
 
     public RuntimeDescriptor runtimeDescriptor(UUID queryId, int attempt, String jobToken) {

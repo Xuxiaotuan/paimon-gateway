@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -78,6 +79,11 @@ class QueryCleanupServiceTest {
             }
 
             @Override
+            public Set<ResultKey> findCurrent(Set<ResultKey> queries, Instant now) {
+                return Set.of();
+            }
+
+            @Override
             public void revoke(UUID queryId, int attempt, Instant revokedAt) {
                 operations.add("revoke-failed");
                 throw new IllegalStateException("revocation unavailable");
@@ -104,6 +110,11 @@ class QueryCleanupServiceTest {
             @Override
             public Optional<ResultRecord> findCurrent(UUID queryId, int attempt, Instant now) {
                 return Optional.empty();
+            }
+
+            @Override
+            public Set<ResultKey> findCurrent(Set<ResultKey> queries, Instant now) {
+                return Set.of();
             }
 
             @Override

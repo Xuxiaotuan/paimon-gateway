@@ -15,6 +15,30 @@ interface AccessTokenResponse {
   expiresIn: number
 }
 
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isAccessTokenResponse(value: unknown): value is AccessTokenResponse {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  const candidate = value as Partial<AccessTokenResponse>
+  return isNonBlankString(candidate.accessToken)
+    && candidate.tokenType === 'Bearer'
+    && typeof candidate.expiresIn === 'number'
+    && Number.isFinite(candidate.expiresIn)
+    && candidate.expiresIn > 0
+}
+
+function isIdentity(value: unknown): value is Identity {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  const candidate = value as Partial<Identity>
+  return isNonBlankString(candidate.tenantId) && isNonBlankString(candidate.requesterId)
+}
+
 export class InvalidCredentialsError extends Error {
   constructor() {
     super('Invalid credentials')
@@ -42,17 +66,18 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function authenticatedFetch(path: string, init: RequestInit = {}): Promise<Response> {
-    if (accessToken.value === null) {
+    const requestToken = accessToken.value
+    if (requestToken === null) {
       clearSession()
       await unauthorizedHandler?.()
       return new Response(null, { status: 401 })
     }
 
     const headers = Object.fromEntries(new Headers(init.headers).entries())
-    headers.Authorization = `Bearer ${accessToken.value}`
+    headers.Authorization = `Bearer ${requestToken}`
     const requestInit: RequestInit = { ...init, headers }
     const response = await fetch(apiUrl(path), requestInit)
-    if (response.status === 401) {
+    if (response.status === 401 && accessToken.value === requestToken) {
       clearSession()
       await unauthorizedHandler?.()
     }
@@ -64,8 +89,8 @@ export const useAuthStore = defineStore('auth', () => {
     if (!response.ok) {
       throw new Error(`Identity request failed with status ${response.status}`)
     }
-    const body = await response.json() as Identity
-    if (typeof body.tenantId !== 'string' || typeof body.requesterId !== 'string') {
+    const body: unknown = await response.json()
+    if (!isIdentity(body)) {
       throw new Error('Identity response is invalid')
     }
     identity.value = body
@@ -84,8 +109,15 @@ export const useAuthStore = defineStore('auth', () => {
       throw new Error(`Login request failed with status ${response.status}`)
     }
 
-    const body = await response.json() as AccessTokenResponse
-    if (typeof body.accessToken !== 'string' || body.tokenType !== 'Bearer') {
+    let body: unknown
+    try {
+      body = await response.json()
+    } catch (cause) {
+      clearSession()
+      throw new Error('Login response is invalid', { cause })
+    }
+    if (!isAccessTokenResponse(body)) {
+      clearSession()
       throw new Error('Login response is invalid')
     }
     accessToken.value = body.accessToken

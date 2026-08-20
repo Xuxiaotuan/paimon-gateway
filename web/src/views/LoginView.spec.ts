@@ -19,6 +19,14 @@ function response(status: number, body?: unknown): Response {
   })
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = resolvePromise
+  })
+  return { promise, resolve }
+}
+
 async function renderAt(path: string) {
   const pinia = createPinia()
   const router = createAppRouter(pinia, createMemoryHistory())
@@ -168,5 +176,107 @@ describe('authentication shell', () => {
     expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/protected-resource', {
       headers: { Authorization: 'Bearer active-token' },
     })
+  })
+
+  it('keeps a new login when an older authenticated request later returns 401', async () => {
+    sessionStorage.setItem('paimon-gateway.access-token', 'old-token')
+    const oldResponse = deferred<Response>()
+    fetchMock
+      .mockResolvedValueOnce(response(200, {
+        tenantId: 'tenant-old',
+        requesterId: 'old-user',
+      }))
+      .mockReturnValueOnce(oldResponse.promise)
+      .mockResolvedValueOnce(response(200, {
+        accessToken: 'new-token',
+        tokenType: 'Bearer',
+        expiresIn: 3600,
+      }))
+      .mockResolvedValueOnce(response(200, {
+        tenantId: 'tenant-new',
+        requesterId: 'new-user',
+      }))
+    const { router, pinia } = await renderAt('/')
+    const auth = useAuthStore(pinia)
+
+    const staleRequest = auth.authenticatedFetch('/api/slow-request')
+    await auth.login('new-user', 'new-password')
+    oldResponse.resolve(response(401))
+    await staleRequest
+
+    expect(router.currentRoute.value.fullPath).toBe('/')
+    expect(sessionStorage.getItem('paimon-gateway.access-token')).toBe('new-token')
+    expect(auth.identity).toEqual({ tenantId: 'tenant-new', requesterId: 'new-user' })
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/slow-request', {
+      headers: { Authorization: 'Bearer old-token' },
+    })
+  })
+
+  it('submits credentials only once when duplicate submit events occur together', async () => {
+    const pendingLogin = deferred<Response>()
+    fetchMock.mockReturnValue(pendingLogin.promise)
+    const { container } = await renderAt('/login')
+    const form = container.querySelector('form')
+    expect(form).not.toBeNull()
+
+    form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    pendingLogin.resolve(response(401))
+    expect((await screen.findByRole('alert')).textContent).toContain('用户名或密码不正确')
+    expect(screen.getByRole('button', { name: '登录' }).hasAttribute('disabled')).toBe(false)
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  it.each([
+    ['blank access token', { accessToken: '   ', tokenType: 'Bearer', expiresIn: 3600 }],
+    ['non-Bearer token type', { accessToken: 'token', tokenType: 'bearer', expiresIn: 3600 }],
+    ['zero expiry', { accessToken: 'token', tokenType: 'Bearer', expiresIn: 0 }],
+    ['negative expiry', { accessToken: 'token', tokenType: 'Bearer', expiresIn: -1 }],
+    ['nonnumeric expiry', { accessToken: 'token', tokenType: 'Bearer', expiresIn: '3600' }],
+  ])('rejects %s and clears the existing session', async (_name, payload) => {
+    sessionStorage.setItem('paimon-gateway.access-token', 'existing-token')
+    fetchMock.mockResolvedValueOnce(response(200, payload))
+    const pinia = createPinia()
+    const auth = useAuthStore(pinia)
+    auth.identity = { tenantId: 'existing-tenant', requesterId: 'existing-user' }
+
+    await expect(auth.login('operator', 'password')).rejects.toThrow('Login response is invalid')
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(sessionStorage.getItem('paimon-gateway.access-token')).toBeNull()
+    expect(auth.identity).toBeNull()
+  })
+
+  it('rejects a JSON expiry that overflows to a non-finite number', async () => {
+    sessionStorage.setItem('paimon-gateway.access-token', 'existing-token')
+    fetchMock.mockResolvedValueOnce(new Response(
+      '{"accessToken":"token","tokenType":"Bearer","expiresIn":1e400}',
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ))
+    const pinia = createPinia()
+    const auth = useAuthStore(pinia)
+
+    await expect(auth.login('operator', 'password')).rejects.toThrow('Login response is invalid')
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(sessionStorage.getItem('paimon-gateway.access-token')).toBeNull()
+  })
+
+  it.each([
+    ['blank tenant', { tenantId: '   ', requesterId: 'alice' }],
+    ['blank requester', { tenantId: 'tenant-a', requesterId: '' }],
+    ['nonnumeric tenant', { tenantId: 42, requesterId: 'alice' }],
+  ])('rejects %s from identity restoration and fails closed', async (_name, payload) => {
+    sessionStorage.setItem('paimon-gateway.access-token', 'restored-token')
+    fetchMock.mockResolvedValueOnce(response(200, payload))
+
+    const { router, pinia } = await renderAt('/')
+
+    expect(router.currentRoute.value.name).toBe('login')
+    expect(sessionStorage.getItem('paimon-gateway.access-token')).toBeNull()
+    expect(useAuthStore(pinia).identity).toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })

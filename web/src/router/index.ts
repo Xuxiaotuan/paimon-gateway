@@ -5,13 +5,30 @@ import { useAuthStore } from '../stores/auth'
 import LoginView from '../views/LoginView.vue'
 
 export function safeInternalRedirect(value: unknown): string | null {
-  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) {
+  if (typeof value !== 'string') {
     return null
   }
-  if (value.includes('\\') || /[\r\n]/.test(value)) {
-    return null
+
+  let candidate = value
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (!candidate.startsWith('/')
+      || candidate.startsWith('//')
+      || candidate.includes('\\')
+      || /[\u0000-\u001f\u007f]/.test(candidate)) {
+      return null
+    }
+    let decoded: string
+    try {
+      decoded = decodeURIComponent(candidate)
+    } catch {
+      return null
+    }
+    if (decoded === candidate) {
+      return value
+    }
+    candidate = decoded
   }
-  return value
+  return null
 }
 
 export function createAppRouter(pinia: Pinia, history: RouterHistory = createWebHistory()) {

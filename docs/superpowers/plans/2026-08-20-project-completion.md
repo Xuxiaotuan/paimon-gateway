@@ -125,6 +125,32 @@
 - [ ] 运行 `npm --prefix web test -- --run` 与 `npm --prefix web run build`。
 - [ ] 提交：`feat: add web authentication shell`。
 
+### Task 5A: 查询运维 API 与稳定错误契约
+
+**Why added:** 对当前 Controller、Store 和测试的只读盘点证明，原计划假设的任务状态、列表和详情 API 尚不存在；继续直接实现 Tasks 6–7 会产生无法工作的假页面。
+
+**Files:**
+- Modify: `gateway-api/src/main/java/com/company/paimon/gateway/job/QueryJobStore.java`
+- Modify: `gateway-api/src/main/java/com/company/paimon/gateway/job/JdbcQueryJobStore.java`
+- Modify: `gateway-api/src/main/java/com/company/paimon/gateway/job/QueryLifecycleService.java`
+- Modify: `gateway-api/src/main/java/com/company/paimon/gateway/job/QueryLifecycleController.java`
+- Create: `gateway-api/src/main/java/com/company/paimon/gateway/common/ApiExceptionHandler.java`
+- Test: `gateway-api/src/test/java/com/company/paimon/gateway/job/QueryOperationsControllerMvcTest.java`
+- Test: `gateway-api/src/test/java/com/company/paimon/gateway/policy/PolicyAuditIT.java`
+
+**Interfaces:**
+- `GET /api/queries?limit=`：只返回当前 JWT 租户且当前 requester 可见的任务，按更新时间倒序，limit 默认 100、最大 500。
+- `GET /api/queries/{queryId}?attempt=`：返回可见任务详情、终态信息和可下载状态；不得返回 SQL 原文、policy snapshot、CR 名称、结果 URI、Token 或凭据。
+- `GET /api/queries/{queryId}/status?attempt=`：返回轮询所需的最小状态、更新时间和稳定失败摘要。
+- API 错误统一为稳定、无敏感信息的 JSON `{code,message}`，覆盖 400/401/403/404/409/410；不暴露异常栈、SQL、Token 或凭据。
+- 终态 `REJECTED|FINISHED|FAILED|CANCELLED|TIMEOUT|CLEANED` 不允许取消；冲突返回 409。
+
+- [ ] 先写失败测试证明租户/requester 隔离、列表上限、状态轮询、稳定错误体、敏感字段缺失和终态取消冲突。
+- [ ] Store 查询使用参数绑定并保持 PostgreSQL/H2 兼容；不新增第二套任务状态来源。
+- [ ] 失败摘要只使用受控状态/错误分类；当前没有可信持久化错误详情时不得伪造 Runner 原因。
+- [ ] 运行 Query、Policy/Audit 集成测试及 Gateway 全套验证。
+- [ ] 提交：`feat: add query operations api`。
+
 ### Task 6: 元数据浏览与 SQL 工作台
 
 **Files:**
@@ -238,4 +264,3 @@
 - 文档与代码接口一致，包含启动、配置、部署、运维与验收证据。
 - 分支只剩被忽略的本地构建产物；所有计划内产品变更均已提交。
 - 未执行真实集群验收时，最终状态明确为 `external_blocked`，不升级为“已上线”。
-

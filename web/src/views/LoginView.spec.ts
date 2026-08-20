@@ -212,6 +212,116 @@ describe('authentication shell', () => {
     })
   })
 
+  it('keeps a reauthenticated session when an old request returns 401 for the same token string', async () => {
+    sessionStorage.setItem('paimon-gateway.access-token', 'repeated-token')
+    const oldResponse = deferred<Response>()
+    fetchMock
+      .mockResolvedValueOnce(response(200, {
+        tenantId: 'tenant-a',
+        requesterId: 'old-user',
+      }))
+      .mockReturnValueOnce(oldResponse.promise)
+      .mockResolvedValueOnce(response(200, {
+        accessToken: 'repeated-token',
+        tokenType: 'Bearer',
+        expiresIn: 3600,
+      }))
+      .mockResolvedValueOnce(response(200, {
+        tenantId: 'tenant-a',
+        requesterId: 'new-user',
+      }))
+    const { router, pinia } = await renderAt('/')
+    const auth = useAuthStore(pinia)
+
+    const staleRequest = auth.authenticatedFetch('/api/same-token-request')
+    await auth.login('new-user', 'new-password')
+    oldResponse.resolve(response(401))
+    await staleRequest
+
+    expect(router.currentRoute.value.fullPath).toBe('/')
+    expect(sessionStorage.getItem('paimon-gateway.access-token')).toBe('repeated-token')
+    expect(sessionStorage.length).toBe(1)
+    expect(auth.identity).toEqual({ tenantId: 'tenant-a', requesterId: 'new-user' })
+  })
+
+  it('does not restore identity when bootstrap completes after logout', async () => {
+    sessionStorage.setItem('paimon-gateway.access-token', 'restored-token')
+    const identityResponse = deferred<Response>()
+    fetchMock.mockReturnValueOnce(identityResponse.promise)
+    const pinia = createPinia()
+    const auth = useAuthStore(pinia)
+
+    const bootstrap = auth.bootstrap()
+    auth.logout()
+    identityResponse.resolve(response(200, {
+      tenantId: 'tenant-a',
+      requesterId: 'stale-user',
+    }))
+    await bootstrap
+
+    expect(sessionStorage.getItem('paimon-gateway.access-token')).toBeNull()
+    expect(auth.identity).toBeNull()
+  })
+
+  it('does not establish a login whose response arrives after logout', async () => {
+    const loginResponse = deferred<Response>()
+    fetchMock
+      .mockReturnValueOnce(loginResponse.promise)
+      .mockResolvedValueOnce(response(200, {
+        tenantId: 'tenant-a',
+        requesterId: 'stale-user',
+      }))
+    const pinia = createPinia()
+    const auth = useAuthStore(pinia)
+
+    const loginResult = auth.login('operator', 'password').then(
+      () => 'resolved',
+      () => 'rejected',
+    )
+    auth.logout()
+    loginResponse.resolve(response(200, {
+      accessToken: 'late-token',
+      tokenType: 'Bearer',
+      expiresIn: 3600,
+    }))
+
+    expect(await loginResult).toBe('rejected')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(sessionStorage.getItem('paimon-gateway.access-token')).toBeNull()
+    expect(auth.identity).toBeNull()
+  })
+
+  it('does not let an old invalid login response clear a newer session', async () => {
+    sessionStorage.setItem('paimon-gateway.access-token', 'repeated-token')
+    const staleLoginResponse = deferred<Response>()
+    fetchMock
+      .mockReturnValueOnce(staleLoginResponse.promise)
+      .mockResolvedValueOnce(response(200, {
+        accessToken: 'repeated-token',
+        tokenType: 'Bearer',
+        expiresIn: 3600,
+      }))
+      .mockResolvedValueOnce(response(200, {
+        tenantId: 'tenant-a',
+        requesterId: 'new-user',
+      }))
+    const pinia = createPinia()
+    const auth = useAuthStore(pinia)
+    auth.identity = { tenantId: 'tenant-a', requesterId: 'old-user' }
+
+    const staleLogin = auth.login('old-user', 'password').catch(() => undefined)
+    await auth.login('new-user', 'password')
+    staleLoginResponse.resolve(response(200, {
+      accessToken: ' ',
+      tokenType: 'Bearer',
+      expiresIn: 3600,
+    }))
+    await staleLogin
+
+    expect(sessionStorage.getItem('paimon-gateway.access-token')).toBe('repeated-token')
+    expect(auth.identity).toEqual({ tenantId: 'tenant-a', requesterId: 'new-user' })
+  })
+
   it('submits credentials only once when duplicate submit events occur together', async () => {
     const pendingLogin = deferred<Response>()
     fetchMock.mockReturnValue(pendingLogin.promise)

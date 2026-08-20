@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { apiUrl } from '../services/http'
+import { apiUrl, trustedAbsoluteApiUrl } from '../services/http'
 
 const TOKEN_STORAGE_KEY = 'paimon-gateway.access-token'
 
@@ -103,7 +103,7 @@ export const useAuthStore = defineStore('auth', () => {
     unauthorizedHandler = handler
   }
 
-  async function authenticatedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  async function sendAuthenticated(target: string, init: RequestInit): Promise<Response> {
     const requestSession = currentSession()
     if (requestSession === null) {
       await unauthorizedHandler?.()
@@ -113,11 +113,19 @@ export const useAuthStore = defineStore('auth', () => {
     const headers = Object.fromEntries(new Headers(init.headers).entries())
     headers.Authorization = `Bearer ${requestSession.token}`
     const requestInit: RequestInit = { ...init, headers }
-    const response = await fetch(apiUrl(path), requestInit)
+    const response = await fetch(target, requestInit)
     if (response.status === 401 && clearSession(requestSession)) {
       await unauthorizedHandler?.()
     }
     return response
+  }
+
+  function authenticatedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+    return sendAuthenticated(apiUrl(path), init)
+  }
+
+  function authenticatedFetchAbsolute(url: string, init: RequestInit = {}): Promise<Response> {
+    return sendAuthenticated(trustedAbsoluteApiUrl(url), init)
   }
 
   async function loadIdentity(session: SessionStamp): Promise<void> {
@@ -207,6 +215,7 @@ export const useAuthStore = defineStore('auth', () => {
     initialized,
     isAuthenticated,
     authenticatedFetch,
+    authenticatedFetchAbsolute,
     bootstrap,
     login,
     logout,

@@ -8,4 +8,4 @@
 
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 20rem; min-height: 100vh; }
-button, input { font: inherit; }
+button, input, select, textarea { font: inherit; }

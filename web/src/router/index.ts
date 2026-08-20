@@ -3,6 +3,8 @@ import { createRouter, createWebHistory, type RouterHistory } from 'vue-router'
 import AppLayout from '../layouts/AppLayout.vue'
 import { useAuthStore } from '../stores/auth'
 import LoginView from '../views/LoginView.vue'
+import MetadataView from '../views/MetadataView.vue'
+import SqlWorkbenchView from '../views/SqlWorkbenchView.vue'
 
 export function safeInternalRedirect(value: unknown): string | null {
   if (typeof value !== 'string') {
@@ -40,7 +42,11 @@ export function createAppRouter(pinia: Pinia, history: RouterHistory = createWeb
         path: '/',
         component: AppLayout,
         meta: { requiresAuth: true },
-        children: [{ path: '', name: 'home', component: { template: '<p>欢迎使用 Paimon Gateway</p>' } }],
+        children: [
+          { path: '', name: 'home', component: { template: '<p>欢迎使用 Paimon Gateway</p>' } },
+          { path: 'metadata', name: 'metadata', component: MetadataView },
+          { path: 'sql', name: 'sql', component: SqlWorkbenchView },
+        ],
       },
       { path: '/:pathMatch(.*)*', redirect: '/' },
     ],

@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Treat all Task8 fixes as one tightly coupled delivery; do not dispatch subagents or publish partial commits.
-- Run every Maven command with `/Users/xujiawei/Library/Java/JavaVirtualMachines/ms-17.0.14/Contents/Home` as `JAVA_HOME`.
+- Run every Maven command with `JAVA_HOME` pointing to Java 17.
 - Preserve pre-existing untracked `gateway-api/target/` and `query-runner/target/` directories.
 - Do not claim live Kubernetes verification.
 

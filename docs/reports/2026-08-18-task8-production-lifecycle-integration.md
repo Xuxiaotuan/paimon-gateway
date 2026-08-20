@@ -16,7 +16,7 @@ Implemented the approved minimal lifecycle design as one integrated change. Spri
 
 ## JDK 17 verification
 
-JDK: `/Users/xujiawei/Library/Java/JavaVirtualMachines/ms-17.0.14/Contents/Home` (`17.0.14`).
+JDK: Java 17 (`17.0.14`); the original machine-specific installation path has been removed.
 
 - `./infra/e2e/preview-export-cancel.sh` — PASS
   - Gateway unit/integration tests: 66 run, 0 failures, 0 errors.

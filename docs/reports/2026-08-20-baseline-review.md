@@ -29,13 +29,13 @@ The ignore rules are deliberately limited to `target/`, `.omc/`, and
 
 ## Verification
 
-JDK: `/Users/xujiawei/Library/Java/JavaVirtualMachines/ms-17.0.14/Contents/Home`
+JDK: Java 17 (`17.0.14`); the original machine-specific installation path has been removed.
 (`openjdk version "17.0.14" 2025-01-21 LTS`). Maven 3.9.16 was used with this
 `JAVA_HOME`.
 
-- `JAVA_HOME=/Users/xujiawei/Library/Java/JavaVirtualMachines/ms-17.0.14/Contents/Home mvn -f gateway-api/pom.xml test`
+- `mvn -f gateway-api/pom.xml test` with `JAVA_HOME` pointing to Java 17
   - PASS — 66 tests run, 0 failures, 0 errors, 0 skipped; `BUILD SUCCESS`.
-- `JAVA_HOME=/Users/xujiawei/Library/Java/JavaVirtualMachines/ms-17.0.14/Contents/Home mvn -f query-runner/pom.xml test`
+- `mvn -f query-runner/pom.xml test` with `JAVA_HOME` pointing to Java 17
   - PASS — 8 tests run, 0 failures, 0 errors, 0 skipped; `BUILD SUCCESS`.
 - Repository-artifact assertions above
   - PASS — all three exited 0 after the tracked process artifacts were removed.

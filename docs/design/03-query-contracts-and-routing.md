@@ -1,36 +1,25 @@
-# 03 查询契约与路由
+# 查询契约与路由
 
-## 统一请求模型
+完整 HTTP 字段和错误见 [API 契约](../API.md)。
 
-```json
-{
-  "catalog": "paimon_prod",
-  "schema": "dwd",
-  "sql": "SELECT order_id, amount FROM orders WHERE dt = '2026-08-15' LIMIT 100",
-  "intent": "PREVIEW"
-}
-```
+## 用户请求
 
-`intent` 只允许 `METADATA`、`RUNTIME_METADATA`、`PREVIEW`、`EXPORT`。服务端根据规则可拒绝或将 Preview 升级为 Export；客户端不能强制指定 Flink 集群类型。
+`POST /api/queries` 必须带 Bearer JWT 和 `Idempotency-Key`，body 包含 `intent, catalog, schema, sql, exportFormat`。用户 intent 只有 `PREVIEW`、`EXPORT`；`RUNTIME_METADATA` 由固定元数据接口在服务端创建。
 
-## 路由表
+SQL 只允许单条 `SELECT`、`SHOW`、`DESCRIBE`。Preview 自动补充或收紧 `LIMIT`，最大 1,000；策略可以分别允许 Preview/Export，并要求指定分区键谓词。当前实现没有并发配额、Export bytes 配额、JOIN 数或 GROUP BY 字段数限制，不应在文档中承诺。
 
-| 意图 | 前置条件 | 执行器 | 产物 |
-|---|---|---|---|
-| METADATA | 授权通过 | Gravitino REST | 同步 JSON |
-| RUNTIME_METADATA | 仅允许固定系统表模板 | Session Job 或直连只读元数据适配器 | 缓存 JSON |
-| PREVIEW | 只读、单语句、满足 LIMIT/分区/配额 | Session Job | 最多 100 行 JSON |
-| EXPORT | 只读、授权通过、容量与并发许可 | Application Job | CSV/Parquet 文件 |
+## 路由
 
-## SQL 准入规则
+| 请求 | 执行路径 | 产物 |
+| --- | --- | --- |
+| Catalog/Schema/Table | Gateway 同步调用 Gravitino 并按数据库策略过滤 | HTTP JSON |
+| Paimon runtime kind | Gateway 缓存；未命中创建 `RUNTIME_METADATA` | Session Job，`data.json` |
+| Preview | `FlinkSessionJob` 引用 `paimon-query-session` | 最多 1,000 行 `data.json` |
+| Export | 独立 `FlinkDeployment` Application Job | `data.csv` 或 `data.parquet` |
 
-1. 解析 AST 后只允许 `SELECT`、`SHOW`、`DESCRIBE`；拒绝多语句与所有写操作。
-2. Catalog、Schema、Table 必须来自解析结果，并按用户/租户策略逐一授权。
-3. Preview 自动添加 `LIMIT 100`；用户值最大为 1,000；大表 `SELECT *` 最大为 100。
-4. 标记为需要分区过滤的表，必须命中允许的分区键；无法静态判定时拒绝或要求 Export 审批。
-5. Preview 最多两表 JOIN、五个 GROUP BY 字段；禁止策略标记的高基数字段聚合。
+Gateway 返回 `202 {queryId}` 后，前端有界轮询 `/api/queries/{queryId}/status`；HTTP 请求线程不等待 Flink 完成。结果路径、CR 名、Job Token 和批准 SQL 都由服务端产生。
 
-## 请求到结果的状态机
+## 状态机
 
 ```mermaid
 stateDiagram-v2
@@ -39,6 +28,7 @@ stateDiagram-v2
   ANALYZING --> REJECTED
   ANALYZING --> SUBMITTED
   SUBMITTED --> RUNNING
+  SUBMITTED --> CANCELLED
   RUNNING --> FINISHED
   RUNNING --> FAILED
   RUNNING --> CANCELLED
@@ -49,5 +39,4 @@ stateDiagram-v2
   TIMEOUT --> CLEANED
 ```
 
-HTTP `POST /queries` 在 `SUBMITTED` 前返回 `202 Accepted` 与 `queryId`；前端通过 `GET /queries/{queryId}` 轮询或订阅状态。不要在 HTTP 请求线程中等待 Flink 完成。
-
+取消认领可以在 Flink dispatch 前将 `SUBMITTED` 原子变为 `CANCELLED`。终态不得回退；callback 使用 `(queryId, attempt, eventId)` 幂等。

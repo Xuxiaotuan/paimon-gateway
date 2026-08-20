@@ -209,7 +209,7 @@
 - Test: focused unit, Fabric8 resource, scheduler and PostgreSQL-mode integration tests.
 
 **Interfaces:**
-- Runner image、`local:///opt/flink/usrlib/paimon-query-runner.jar`、Session Deployment、Flink ServiceAccount 与 recovery batch/interval 均来自受校验配置，不再使用 `your-registry` 或 `/opt/flink/lib` 硬编码。
+- Runner image、`local:///opt/flink/usrlib/paimon-query-runner.jar`、Session Deployment、Flink ServiceAccount 与 recovery batch/interval 均来自受校验配置，不再使用 Registry 占位镜像名或 `/opt/flink/lib` 硬编码 Runner JAR。
 - Store 以有界批次返回 `SUBMITTED|RUNNING` 的可协调任务；Recovery 按 CR 类型/名称读取实际状态，仅把匹配 label/attempt 的终态通过现有幂等状态机写回。
 - CR 不存在、非终态、标签不匹配或暂时读取失败均不得伪造终态；单个失败不阻塞批次其余任务。
 - Job Token 使用带版本、过期时间、queryId 与 attempt 绑定的 HMAC 格式；默认 24 小时且可配置，解析有界、常量时间验签，过期 Token 不得读取 descriptor 或提交 callback。

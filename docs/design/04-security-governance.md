@@ -1,34 +1,32 @@
-# 04 安全、权限与审计
+# 安全、策略与审计
 
-## 授权顺序
+## 身份与授权顺序
 
 ```text
-认证 → 租户解析 → SQL AST 解析 → 表级授权 → 风险规则 → 配额预占 → 创建任务
+bootstrap 登录 → HS256 JWT 验签 → 服务端 tenant/requester → SQL AST → 数据库表策略 → 提交与审计
 ```
 
-授权必须发生在 SQL 执行前；QueryRunner 不信任客户端或前端传入的任何资源位置。
+JWT 有效期 1 小时，Secret 至少 32 UTF-8 字节。当前 bootstrap 只有单一配置身份，不是完整 IAM。请求体/Header 不能覆盖 tenant/requester；查询列表、详情、结果按 tenant + requester 隔离，策略和审计按 tenant 隔离。
 
-## 最小策略模型
+## 当前策略模型
 
-| 策略字段 | 作用 |
-|---|---|
-| tenant_id / principal_id | 定义策略主体 |
-| catalog / schema / table | 精确资源范围，不支持未显式授权的通配访问 |
-| allow_preview / allow_export | 区分交互查询和导出权限 |
-| required_partition_keys | 大表查询所需的分区字段 |
-| max_preview_rows / max_export_bytes | 限制结果规模 |
-| max_concurrent_preview / max_concurrent_export | 限制并发 |
-| retention_hours | 控制结果保存期 |
+| 字段 | 作用 |
+| --- | --- |
+| `qualifiedTable` | 精确 `catalog.schema.table`，无通配 |
+| `previewAllowed` | 是否允许 Preview |
+| `exportAllowed` | 是否允许 Export |
+| `requiresPartitionPredicate` | 是否要求分区谓词 |
+| `partitionKeys` | 可满足要求的分区键 |
+| `version` | `If-Match` 乐观并发版本 |
 
-## 必须记录的审计字段
+策略以 append-only 版本保存，删除写 tombstone。当前没有列脱敏、行级过滤、并发/字节配额、审批流或可配置结果保留期；不能把这些当作已实现能力。
 
-`queryId`、请求人、租户、请求时间、SQL 摘要（hash + 脱敏文本）、解析出的表、决策（允许/拒绝）、规则命中、路由、Flink CR 名称、状态变更、结果路径、下载行为和失败摘要。
+## 审计
 
-## 关键防护
+事件类型为 `QUERY_REJECTED, QUERY_SUBMITTED, QUERY_CALLBACK, QUERY_DOWNLOAD, QUERY_CANCELLED`。字段见 [API](../API.md)。SQL 只保存 SHA-256 和最长 256 字符规范化摘要；不返回策略快照、CR 名、结果 URI、Token 或凭据。
 
-- 标识符通过白名单校验并统一引用；不得直接拼接未校验的 Catalog、Schema、Table。
-- Catalog 属性与回调地址由服务端配置，不接受请求参数覆盖。
-- 回调使用内部网络、短期 Job Token 和 `queryId + attempt` 幂等键；禁止匿名回调。
-- 结果文件不公开桶访问；下载时重新检查用户/租户授权。
-- 敏感列在元数据和结果层分别处理：元数据可见不等于查询可见。
+## 内部边界
 
+Web/Ingress 不暴露 `/internal/**`。Runner descriptor 使用 `X-Job-Token`，callback body 携带同一作用域 Token。Token 绑定 query/attempt、默认 24 小时且最大 7 天；它出现在 Flink CR args，因此 CR read 是敏感权限。Gateway Role 无 Secret read 和 wildcard。
+
+结果下载同时需要 JWT 和短时签名 token；Gateway 再校验 requester、过期/撤销、固定路径和普通文件。签名 URL 不是公开对象存储地址。

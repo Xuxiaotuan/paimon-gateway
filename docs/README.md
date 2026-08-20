@@ -1,23 +1,30 @@
-# Paimon Gateway 设计文档索引
+# Paimon Gateway 文档
 
-本目录是对根目录 [readme.md](../readme.md) 原始 MVP 方案的优化版。原文保留，作为需求来源；以下文档定义后续实现应遵循的架构与验收边界。
+本文档集以当前实现为准。`docs/design/` 中保留产品和设计背景；发生冲突时，以根目录手册、当前代码、配置与迁移为准。
 
-## 阅读顺序
+## 从哪里开始
 
-1. [01 产品边界与成功标准](design/01-product-scope.md)
-2. [02 目标架构](design/02-target-architecture.md)
-3. [03 查询契约与路由](design/03-query-contracts-and-routing.md)
-4. [04 安全、权限与审计](design/04-security-governance.md)
-5. [05 执行控制面](design/05-execution-control-plane.md)
-6. [06 结果、状态与可靠性](design/06-results-state-reliability.md)
-7. [07 部署与可观测性](design/07-deployment-operations.md)
-8. [08 分阶段交付路线图](design/08-delivery-roadmap.md)
-9. [MVP 实施计划](superpowers/plans/2026-08-15-paimon-gateway-mvp.md)
-10. [全项目收尾实施计划](superpowers/plans/2026-08-20-project-completion.md)
+| 读者 | 文档 |
+| --- | --- |
+| 新开发者 | [根目录说明](../readme.md)、[目标架构](design/02-target-architecture.md)、[API](API.md) |
+| 配置维护者 | [配置手册](CONFIGURATION.md) |
+| 部署人员 | [部署手册](DEPLOYMENT.md)、[部署设计](design/07-deployment-operations.md) |
+| 值班与排障 | [运维手册](OPERATIONS.md) |
+| 项目负责人 | [交付路线图](design/08-delivery-roadmap.md)、[自动化验收报告](reports/2026-08-20-full-project-acceptance.md) |
 
-## 优化结论
+## 设计文档
 
-- MVP 采用 **模块化单体 Gateway + 独立 QueryRunner**，不在起步阶段创建 11 个 Maven 模块。
-- 元数据、预览和导出统一建模为异步 Query Job；HTTP 只负责提交与读取状态，不在请求线程内轮询 Flink。
-- Gravitino 是 Catalog 配置与静态元数据的唯一控制面；QueryRunner 每次从其读取已批准的 Catalog 配置，不允许客户端传入 warehouse 或存储凭据。
-- Preview 是受限的交互式能力；Export 是异步产物能力。两者的资源配额、超时、结果保留和审计均不同。
+1. [产品范围](design/01-product-scope.md)
+2. [目标架构与数据流](design/02-target-architecture.md)
+3. [查询契约与路由](design/03-query-contracts-and-routing.md)
+4. [安全与治理](design/04-security-governance.md)
+5. [执行控制面](design/05-execution-control-plane.md)
+6. [结果、状态与可靠性](design/06-results-state-reliability.md)
+7. [部署与运维设计](design/07-deployment-operations.md)
+8. [交付状态与路线图](design/08-delivery-roadmap.md)
+
+## 当前证据边界
+
+确定性本地验收已覆盖认证、可信租户/请求人隔离、策略、元数据、SQL 风控、Preview、Export、取消、签名下载、审计、结果清理、恢复，以及 Docker/Kustomize 静态契约。Task 9 自动化已交付；Live E2E 入口具有非生产门禁，但本轮未执行。
+
+以下仍为 `external_blocked`：真实 PostgreSQL 多副本锁与 `SKIP LOCKED`、Kubernetes/Flink Operator 调和、CNI NetworkPolicy、RWX 跨 Pod 语义、Ingress/TLS、外部 Secret 控制器、镜像仓库拉取、容器漏洞扫描和真实查询全链路。文档不会把这些静态或模拟证据升级为生产验收。

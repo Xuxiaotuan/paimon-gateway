@@ -1,32 +1,29 @@
-# 05 执行控制面
+# 执行控制面
 
-## 两类作业
+## 两类 Flink 资源
 
-| 类型 | Session Job | Application Job |
-|---|---|---|
-| 用途 | Preview、固定系统表查询 | Export |
-| 集群 | 常驻共享 Session Cluster | 每任务独立集群 |
-| 超时 | 默认 30 秒 | 默认 30 分钟 |
-| 结果 | JSON，严格行数限制 | CSV/Parquet，对象存储落盘 |
-| 清理 | 完成后删除 FlinkSessionJob | 完成/超时后删除 FlinkDeployment |
+| 类型 | 用途 | CR | 结果 |
+| --- | --- | --- | --- |
+| Session Job | Preview、固定运行态元数据 | `FlinkSessionJob`，引用 `paimon-query-session` | JSON |
+| Application Job | Export | 每任务 `FlinkDeployment` | CSV/Parquet |
+
+Gateway 从配置读取 namespace、Runner image/JAR、SessionDeployment、ServiceAccount、RWX claim 和恢复批次。动态资源带 queryId/attempt 和稳定 runtime label；Kubernetes API 的 CR status 是 Runner 运行健康与丢失 callback 恢复来源。
 
 ## QueryRunner 契约
 
-输入为 `queryId`、`attempt`、服务端生成 SQL 路径、结果路径、结果格式和受信任的 Gateway/Gravitino 地址。它的顺序固定：
+Runner 的固定顺序：
 
-1. 获取短期 Job Token 并读取已批准的任务描述。
-2. 从 Gravitino 读取 Catalog 属性并注册 Paimon Catalog。
-3. 校验任务描述中的目标 Catalog/Schema 与 SQL AST 的资源一致。
-4. 执行一条 SQL：Preview 用有界收集写 JSON；Export 用 `INSERT INTO` 文件系统 sink 写产物。
-5. 以 `queryId + attempt` 回调终态；重复回调不得覆盖已成功的更高 attempt。
+1. 用启动 Job Token 回调 `RUNNING`；
+2. 用 `X-Job-Token` 获取 runtime descriptor；
+3. 从 Gravitino 获取 Catalog properties，补充 `type=paimon` 后注册 Flink Catalog；
+4. 在指定 Catalog/Schema 执行服务端批准 SQL；
+5. Preview/运行态元数据写 `data.json`，Export 写 `data.csv` 或 `data.parquet`；
+6. 回调 `FINISHED` 和结果元数据，异常回调 `FAILED`。
 
-## 修正原设计中的执行风险
+Runner 不从用户请求直接接受 SQL、Catalog credentials、结果路径或 callback URL。Preview/运行态结果由 `TableResult` 有界写出；Export writer 生成文件后再发布。
 
-- `TableEnvironment.executeSql()` 返回 `TableResult`，不是 `Table`；Preview 和 Export 必须采用不同 API 路径。
-- 系统表 API 不应在 Web 请求内循环等待 60 秒。缓存未命中时创建任务并异步返回，前端再读取状态；高频只读元数据后续可替换为 Paimon Java API 适配器。
-- `$files` 不应依赖无排序保证的 `OFFSET` 作稳定分页；MVP 只提供有上限的采样/摘要，后续基于可排序键或专门索引提供分页。
+## 取消和恢复
 
-## 资源与取消
+取消先持久化终态及 outbox，再删除 CR、撤销结果和清理文件。Gateway 启动/定时恢复 pending dispatch/cancel；状态恢复用 V11 lease 有界读取 `SUBMITTED|RUNNING` CR，只有类型、名称、label 和 attempt 匹配的真实终态才会写回。CR 缺失、非终态或临时读取失败不会伪造失败。
 
-Gateway 创建 CR 前预占租户配额；CR Watcher 将 Flink 状态映射到任务状态。取消操作必须同时标记“取消请求中”、删除 CR，并以 Watcher 或超时兜底确认最终状态。
-
+当前没有用户配额预占、Watcher 流式订阅或自动超时扫描器；实现使用 callback 加定时 CR reconciliation。

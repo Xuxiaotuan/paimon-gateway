@@ -57,7 +57,7 @@ class JdbcResultAccessServiceTest {
         assertThat(metadata.size()).isEqualTo(5);
         assertThat(metadata.checksum()).hasSize(64);
         assertThat(grant.url().toString()).startsWith("http://gateway.test/api/query-results/download?token=");
-        assertThat(restarted.download(grant.url())).isEqualTo(output);
+        assertThat(restarted.download(grant.url()).output()).isEqualTo(output);
     }
 
     @Test
@@ -104,6 +104,30 @@ class JdbcResultAccessServiceTest {
         assertThatThrownBy(() -> service().recordCompleted(job, outside.toUri(), "CSV"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("output must match the issued result URI contract");
+    }
+
+    @Test
+    void repeatedPublicationIsIdempotentButConflictingPublicationFailsClosed() throws Exception {
+        QueryJob job = finishedJob();
+        Path csv = output(job, "data.csv");
+        Path parquet = output(job, "data.parquet");
+        Files.createDirectories(csv.getParent());
+        Files.writeString(csv, "id\n1\n");
+        Files.writeString(parquet, "different-result");
+        ResultAccessService access = service();
+
+        ResultAccessService.ResultMetadata first = access.recordCompleted(job, csv.toUri(), "CSV");
+        ResultAccessService.ResultMetadata replay = access.recordCompleted(job, csv.toUri(), "CSV");
+
+        assertThat(replay).isEqualTo(first);
+        assertThatThrownBy(() -> access.recordCompleted(job, parquet.toUri(), "PARQUET"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Conflicting result publication");
+        assertThat(new JdbcTemplate(dataSource).queryForObject(
+                "SELECT COUNT(*) FROM query_result WHERE query_id = ? AND attempt = ?",
+                Integer.class,
+                job.queryId(),
+                job.attempt())).isOne();
     }
 
     private ResultAccessService service() {

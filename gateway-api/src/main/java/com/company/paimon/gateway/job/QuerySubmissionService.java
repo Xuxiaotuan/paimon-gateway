@@ -23,6 +23,7 @@ public final class QuerySubmissionService {
     private final Clock clock;
     private final RuntimeDescriptorSettings runtimeDescriptorSettings;
     private final ResultAccessService resultAccess;
+    private final SubmissionAudit submissionAudit;
     private final CallbackAudit callbackAudit;
 
     public QuerySubmissionService(
@@ -49,6 +50,8 @@ public final class QuerySubmissionService {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
         this.resultAccess = null;
+        this.submissionAudit = (job, fingerprint) -> {
+        };
         this.callbackAudit = (job, callback, applied) -> {
         };
     }
@@ -69,6 +72,8 @@ public final class QuerySubmissionService {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
         this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
+        this.submissionAudit = (job, fingerprint) -> {
+        };
         this.callbackAudit = (job, callback, applied) -> {
         };
     }
@@ -91,28 +96,35 @@ public final class QuerySubmissionService {
         this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
         this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
         QueryAuditService requiredAudit = Objects.requireNonNull(audit, "audit");
+        this.submissionAudit = requiredAudit::recordSubmitted;
         this.callbackAudit = requiredAudit::recordCallback;
     }
 
     public synchronized QueryJob submit(QuerySubmission submission) {
         Objects.requireNonNull(submission, "submission");
-        QueryJob existing = store.findByIdempotencyKey(submission.tenantId(), submission.idempotencyKey());
-        if (existing != null) {
-            return existing;
-        }
-
         Instant now = clock.instant();
         QueryJob analyzing = new QueryJob(
                 UUID.randomUUID(), 0, ANALYZING, submission.intent(), submission.requesterId(), submission.tenantId(),
                 submission.policySnapshot(), submission.catalog(), submission.schema(), submission.sql(), null, now, now,
                 submission.exportFormat());
-        store.save(analyzing, submission.idempotencyKey());
-        QueryJob submitted = transitions.transition(new QueryJobTransition(
-                analyzing.queryId(), analyzing.attempt(), UUID.randomUUID(), ANALYZING, SUBMITTED)).job();
+        QueryAuditService.SqlFingerprint fingerprint = QueryAuditService.fingerprint(submission.originalSql());
+        InMemoryQueryJobTransitionStore.SubmissionClaim claim = store.claimSubmission(
+                analyzing,
+                submission.idempotencyKey(),
+                fingerprint.sha256());
+        QueryJob submitted = claim.created()
+                ? transitions.transition(new QueryJobTransition(
+                        analyzing.queryId(), analyzing.attempt(), UUID.randomUUID(), ANALYZING, SUBMITTED)).job()
+                : claim.job();
 
-        // Saving and transitioning complete before this external gateway is invoked.
-        flinkJobGateway.submit(submitted, resultPaths.resultPath(submitted.tenantId(), submitted.queryId(), submitted.attempt()),
-                jobTokens.issue(submitted));
+        submissionAudit.record(submitted, fingerprint);
+        if (!store.isDispatched(submitted)) {
+            flinkJobGateway.submit(
+                    submitted,
+                    resultPaths.resultPath(submitted.tenantId(), submitted.queryId(), submitted.attempt()),
+                    jobTokens.issue(submitted));
+            store.markDispatched(submitted);
+        }
         return submitted;
     }
 
@@ -125,7 +137,7 @@ public final class QuerySubmissionService {
         QueryJobTransitionResult result = transitions.transition(new QueryJobTransition(
                 callback.queryId(), callback.attempt(), callback.eventId(), job.status(), callback.status()));
         callbackAudit.record(result.job(), callback, result.applied());
-        if (result.applied() && callback.status() == QueryStatus.FINISHED && callback.resultPath() != null) {
+        if (callback.status() == QueryStatus.FINISHED && callback.resultPath() != null) {
             if (resultAccess == null) {
                 throw new IllegalStateException("Result access service is not configured");
             }
@@ -166,6 +178,11 @@ public final class QuerySubmissionService {
                 runtimeDescriptorSettings.maxRows(),
                 runtimeDescriptorSettings.callbackUrl(),
                 jobTokens.issue(job));
+    }
+
+    @FunctionalInterface
+    private interface SubmissionAudit {
+        void record(QueryJob job, QueryAuditService.SqlFingerprint fingerprint);
     }
 
     @FunctionalInterface

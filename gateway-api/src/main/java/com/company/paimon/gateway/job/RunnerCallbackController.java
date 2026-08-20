@@ -27,6 +27,8 @@ public final class RunnerCallbackController {
             return ResponseEntity.ok(Map.of("applied", result.applied()));
         } catch (SecurityException exception) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        } catch (InvalidQueryJobTransitionException exception) {
+            return ResponseEntity.ok(Map.of("applied", false));
         }
     }
 }

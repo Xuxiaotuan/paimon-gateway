@@ -11,20 +11,47 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobTransition
 
     private final Map<QueryJobIdentity, QueryJob> jobs = new HashMap<>();
     private final Map<QueryJobEventIdentity, QueryJobTransitionResult> events = new HashMap<>();
-    private final Map<QueryJobIdempotencyIdentity, QueryJobIdentity> idempotencyKeys = new HashMap<>();
+    private final Map<QueryJobIdempotencyIdentity, ClaimedSubmission> idempotencyClaims = new HashMap<>();
+    private final Map<QueryJobIdentity, Boolean> dispatchedJobs = new HashMap<>();
 
     public synchronized void save(QueryJob job) {
         jobs.put(QueryJobIdentity.from(job), job);
     }
 
-    public synchronized QueryJob findByIdempotencyKey(String tenantId, String idempotencyKey) {
-        QueryJobIdentity identity = idempotencyKeys.get(new QueryJobIdempotencyIdentity(tenantId, idempotencyKey));
-        return identity == null ? null : jobs.get(identity);
+    public synchronized SubmissionClaim claimSubmission(
+            QueryJob candidate,
+            String idempotencyKey,
+            String originalSqlSha256) {
+        Objects.requireNonNull(candidate, "candidate");
+        Objects.requireNonNull(idempotencyKey, "idempotencyKey");
+        QueryJobIdempotencyIdentity claimIdentity = new QueryJobIdempotencyIdentity(
+                candidate.tenantId(), idempotencyKey);
+        SubmissionIdentity submissionIdentity = SubmissionIdentity.from(candidate, originalSqlSha256);
+        ClaimedSubmission existing = idempotencyClaims.get(claimIdentity);
+        if (existing != null) {
+            if (!existing.submissionIdentity().equals(submissionIdentity)) {
+                throw new QuerySubmissionConflictException(
+                        "Idempotency key is already bound to a different query submission");
+            }
+            return new SubmissionClaim(jobs.get(existing.jobIdentity()), false);
+        }
+        QueryJobIdentity jobIdentity = QueryJobIdentity.from(candidate);
+        save(candidate);
+        idempotencyClaims.put(claimIdentity, new ClaimedSubmission(jobIdentity, submissionIdentity));
+        dispatchedJobs.put(jobIdentity, false);
+        return new SubmissionClaim(candidate, true);
     }
 
-    public synchronized void save(QueryJob job, String idempotencyKey) {
-        save(job);
-        idempotencyKeys.put(new QueryJobIdempotencyIdentity(job.tenantId(), idempotencyKey), QueryJobIdentity.from(job));
+    public synchronized boolean isDispatched(QueryJob job) {
+        return Boolean.TRUE.equals(dispatchedJobs.get(QueryJobIdentity.from(job)));
+    }
+
+    public synchronized void markDispatched(QueryJob job) {
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        if (!dispatchedJobs.containsKey(identity)) {
+            throw new IllegalStateException("Query submission has not been claimed");
+        }
+        dispatchedJobs.put(identity, true);
     }
 
     public synchronized QueryJob find(UUID queryId, int attempt) {
@@ -53,7 +80,7 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobTransition
         QueryJobIdentity jobIdentity = QueryJobIdentity.from(transition);
         QueryJob job = find(transition.queryId(), transition.attempt());
         if (job.status() != transition.fromStatus()) {
-            throw new IllegalStateException("Query job status does not match transition source");
+            throw new InvalidQueryJobTransitionException("Query job status does not match transition source");
         }
 
         QueryJob updatedJob = job.withStatus(
@@ -82,5 +109,37 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobTransition
     }
 
     private record QueryJobIdempotencyIdentity(String tenantId, String idempotencyKey) {
+    }
+
+    public record SubmissionClaim(QueryJob job, boolean created) {
+        public SubmissionClaim {
+            Objects.requireNonNull(job, "job");
+        }
+    }
+
+    private record ClaimedSubmission(QueryJobIdentity jobIdentity, SubmissionIdentity submissionIdentity) {
+    }
+
+    private record SubmissionIdentity(
+            String requesterId,
+            String intent,
+            String policySnapshot,
+            String catalog,
+            String schema,
+            String sql,
+            String exportFormat,
+            String originalSqlSha256) {
+
+        private static SubmissionIdentity from(QueryJob job, String originalSqlSha256) {
+            return new SubmissionIdentity(
+                    job.requesterId(),
+                    job.intent(),
+                    job.policySnapshot(),
+                    job.catalog(),
+                    job.schema(),
+                    job.sql(),
+                    job.exportFormat(),
+                    Objects.requireNonNull(originalSqlSha256, "originalSqlSha256"));
+        }
     }
 }

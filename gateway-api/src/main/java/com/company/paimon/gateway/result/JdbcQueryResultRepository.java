@@ -37,7 +37,11 @@ public final class JdbcQueryResultRepository implements QueryResultRepository {
                     result.resultUri().toString(), result.size(), result.checksum(), timestamp(result.expiresAt()),
                     timestamp(result.createdAt()), result.queryId(), result.attempt()) == 1;
         } catch (DuplicateKeyException duplicate) {
-            return findCurrent(result.queryId(), result.attempt(), result.createdAt()).isPresent();
+            Optional<ResultRecord> stored = findStored(result.queryId(), result.attempt());
+            if (stored.filter(result::equals).isPresent()) {
+                return true;
+            }
+            throw new IllegalStateException("Conflicting result publication", duplicate);
         }
     }
 
@@ -55,6 +59,16 @@ public final class JdbcQueryResultRepository implements QueryResultRepository {
                               WHERE v.query_id = r.query_id AND v.attempt = r.attempt)
                         """,
                 (resultSet, rowNumber) -> record(resultSet), queryId, attempt, timestamp(now)).stream().findFirst();
+    }
+
+    private Optional<ResultRecord> findStored(UUID queryId, int attempt) {
+        return jdbc.query("""
+                        SELECT query_id, attempt, tenant_id, requester_id, format, result_uri,
+                               size_bytes, checksum_sha256, expires_at, created_at
+                        FROM query_result
+                        WHERE query_id = ? AND attempt = ?
+                        """,
+                (resultSet, rowNumber) -> record(resultSet), queryId, attempt).stream().findFirst();
     }
 
     @Override

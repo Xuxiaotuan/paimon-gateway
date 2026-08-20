@@ -26,7 +26,7 @@ public final class QueryJobStateMachine {
 
     public QueryStatus transition(QueryStatus from, QueryStatus to) {
         if (!canTransition(from, to)) {
-            throw new IllegalStateException("Invalid query job transition: " + from + " -> " + to);
+            throw new InvalidQueryJobTransitionException("Invalid query job transition: " + from + " -> " + to);
         }
         return to;
     }

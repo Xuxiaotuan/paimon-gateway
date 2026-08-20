@@ -11,7 +11,8 @@ public record QuerySubmission(
         String catalog,
         String schema,
         String sql,
-        String exportFormat) {
+        String exportFormat,
+        String originalSql) {
 
     public QuerySubmission {
         requireText(tenantId, "tenantId");
@@ -22,13 +23,27 @@ public record QuerySubmission(
         requireText(catalog, "catalog");
         requireText(schema, "schema");
         requireText(sql, "sql");
+        requireText(originalSql, "originalSql");
         exportFormat = normalizeExportFormat(exportFormat);
+    }
+
+    public QuerySubmission(
+            String tenantId,
+            String requesterId,
+            String intent,
+            String policySnapshot,
+            String idempotencyKey,
+            String catalog,
+            String schema,
+            String sql,
+            String exportFormat) {
+        this(tenantId, requesterId, intent, policySnapshot, idempotencyKey, catalog, schema, sql, exportFormat, sql);
     }
 
     public QuerySubmission(
             String tenantId, String requesterId, String intent, String policySnapshot, String idempotencyKey,
             String catalog, String schema, String sql) {
-        this(tenantId, requesterId, intent, policySnapshot, idempotencyKey, catalog, schema, sql, "CSV");
+        this(tenantId, requesterId, intent, policySnapshot, idempotencyKey, catalog, schema, sql, "CSV", sql);
     }
 
     private static void requireText(String value, String name) {

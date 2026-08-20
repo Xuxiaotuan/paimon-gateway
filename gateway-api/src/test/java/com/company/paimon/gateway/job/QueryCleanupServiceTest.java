@@ -62,6 +62,38 @@ class QueryCleanupServiceTest {
         assertThat(adjacent).exists();
     }
 
+    @Test
+    void revocationFailureIsClassifiedBeforeAnyExternalCancellation() {
+        List<String> operations = new ArrayList<>();
+        ResultPathFactory paths = new ResultPathFactory(resultRoot.toUri());
+        QueryResultRepository repository = new QueryResultRepository() {
+            @Override
+            public boolean save(ResultRecord result) {
+                return true;
+            }
+
+            @Override
+            public Optional<ResultRecord> findCurrent(UUID queryId, int attempt, Instant now) {
+                return Optional.empty();
+            }
+
+            @Override
+            public void revoke(UUID queryId, int attempt, Instant revokedAt) {
+                operations.add("revoke-failed");
+                throw new IllegalStateException("revocation unavailable");
+            }
+        };
+        ResultAccessService access = new ResultAccessService(
+                paths, repository, Clock.systemUTC(), Duration.ofMinutes(5),
+                "cleanup-secret", URI.create("http://gateway.test/api/query-results/download"));
+
+        assertThatThrownBy(() -> new QueryCleanupService(paths, access, gateway(operations, false)).cancel(job()))
+                .isInstanceOfSatisfying(QueryCleanupService.CancellationException.class, failure ->
+                        assertThat(failure.outcome()).isEqualTo(QueryCleanupService.CancellationOutcome.FAILED));
+
+        assertThat(operations).containsExactly("revoke-failed");
+    }
+
     private static ResultAccessService access(ResultPathFactory paths, List<String> operations) {
         QueryResultRepository repository = new QueryResultRepository() {
             @Override

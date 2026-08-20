@@ -26,7 +26,11 @@ public final class QueryCleanupService {
 
     public void cancel(QueryJob job) {
         Objects.requireNonNull(job, "job");
-        access.revoke(job.queryId(), job.attempt());
+        try {
+            access.revoke(job.queryId(), job.attempt());
+        } catch (RuntimeException revokeFailure) {
+            throw new CancellationException(CancellationOutcome.FAILED, revokeFailure);
+        }
 
         RuntimeException failure = null;
         try {
@@ -46,7 +50,7 @@ public final class QueryCleanupService {
         }
 
         if (failure != null) {
-            throw failure;
+            throw new CancellationException(CancellationOutcome.PARTIAL_FAILURE, failure);
         }
     }
 
@@ -77,6 +81,25 @@ public final class QueryCleanupService {
             });
         } catch (IOException exception) {
             throw new IllegalStateException("Unable to list task result prefix", exception);
+        }
+    }
+
+    public enum CancellationOutcome {
+        FAILED,
+        PARTIAL_FAILURE
+    }
+
+    public static final class CancellationException extends IllegalStateException {
+
+        private final CancellationOutcome outcome;
+
+        private CancellationException(CancellationOutcome outcome, RuntimeException cause) {
+            super(cause.getMessage(), cause);
+            this.outcome = Objects.requireNonNull(outcome, "outcome");
+        }
+
+        public CancellationOutcome outcome() {
+            return outcome;
         }
     }
 }

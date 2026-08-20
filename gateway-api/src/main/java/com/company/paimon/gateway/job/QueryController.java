@@ -83,9 +83,11 @@ public final class QueryController {
                     request.catalog(),
                     request.schema(),
                     analysis.rewrittenSql(),
-                    request.exportFormat()));
-            audit.recordSubmitted(job, request.sql());
+                    request.exportFormat(),
+                    request.sql()));
             return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of("queryId", job.queryId()));
+        } catch (QuerySubmissionConflictException exception) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, exception.getMessage(), exception);
         } catch (IllegalArgumentException exception) {
             audit.recordRejected(context, request.sql(), "MALFORMED_REQUEST");
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, exception.getMessage(), exception);

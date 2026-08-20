@@ -17,11 +17,7 @@ public final class QueryLifecycleService {
             QuerySubmissionService submissions, QueryCleanupService cleanup, ResultAccessService results) {
         this(submissions, cleanup, results, new LifecycleAudit() {
             @Override
-            public void downloaded(QueryJob job) {
-            }
-
-            @Override
-            public void cancelled(QueryJob job) {
+            public void cancelled(QueryJob job, QueryAuditService.CancellationOutcome outcome) {
             }
         });
     }
@@ -33,13 +29,8 @@ public final class QueryLifecycleService {
             QueryAuditService audit) {
         this(submissions, cleanup, results, new LifecycleAudit() {
             @Override
-            public void downloaded(QueryJob job) {
-                audit.recordDownload(job);
-            }
-
-            @Override
-            public void cancelled(QueryJob job) {
-                audit.recordCancelled(job);
+            public void cancelled(QueryJob job, QueryAuditService.CancellationOutcome outcome) {
+                audit.recordCancelled(job, outcome);
             }
         });
         Objects.requireNonNull(audit, "audit");
@@ -61,19 +52,25 @@ public final class QueryLifecycleService {
         QueryJob job = submissions.findAuthorized(queryId, attempt, context);
         ResultAccessService.DownloadGrant grant = results.authorizeDownload(
                 job.queryId(), job.attempt(), context.tenantId(), context.requesterId());
-        audit.downloaded(job);
         return grant;
     }
 
     public void cancel(UUID queryId, int attempt, TrustedRequestContext context) {
         QueryJob job = submissions.findAuthorized(queryId, attempt, context);
-        cleanup.cancel(job);
-        audit.cancelled(job);
+        try {
+            cleanup.cancel(job);
+            audit.cancelled(job, QueryAuditService.CancellationOutcome.SUCCESS);
+        } catch (QueryCleanupService.CancellationException failure) {
+            QueryAuditService.CancellationOutcome outcome = switch (failure.outcome()) {
+                case FAILED -> QueryAuditService.CancellationOutcome.FAILED;
+                case PARTIAL_FAILURE -> QueryAuditService.CancellationOutcome.PARTIAL_FAILURE;
+            };
+            audit.cancelled(job, outcome);
+            throw failure;
+        }
     }
 
     private interface LifecycleAudit {
-        void downloaded(QueryJob job);
-
-        void cancelled(QueryJob job);
+        void cancelled(QueryJob job, QueryAuditService.CancellationOutcome outcome);
     }
 }

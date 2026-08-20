@@ -61,7 +61,7 @@ public final class Fabric8FlinkJobGateway implements FlinkJobGateway {
                 .resource(export
                         ? applicationJob(job, gatewayBaseUri, jobToken, resultBaseUri, resultClaimName)
                         : sessionJob(job, gatewayBaseUri, jobToken))
-                .create();
+                .createOrReplace();
     }
 
     @Override

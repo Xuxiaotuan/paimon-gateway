@@ -3,6 +3,7 @@ package com.company.paimon.gateway.audit;
 import com.company.paimon.gateway.job.TrustedRequestContext;
 import com.company.paimon.gateway.job.QueryJob;
 import com.company.paimon.gateway.job.QueryCallback;
+import com.company.paimon.gateway.result.ResultAccessService;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -37,19 +38,29 @@ public class QueryAuditService {
 
     public void recordRejected(TrustedRequestContext context, String sql, String detail) {
         Objects.requireNonNull(context, "context");
-        record(context.tenantId(), context.requesterId(), EventType.QUERY_REJECTED, null, null, sql, detail);
+        record(context.tenantId(), context.requesterId(), EventType.QUERY_REJECTED, null, null, null, sql, detail);
     }
 
     public void recordSubmitted(QueryJob job, String originalSql) {
+        recordSubmitted(job, fingerprint(originalSql));
+    }
+
+    public void recordSubmitted(QueryJob job, SqlFingerprint fingerprint) {
         Objects.requireNonNull(job, "job");
-        record(
+        insert(
                 job.tenantId(),
                 job.requesterId(),
                 EventType.QUERY_SUBMITTED,
                 job.queryId(),
+                job.attempt(),
                 job.queryId(),
-                originalSql,
+                Objects.requireNonNull(fingerprint, "fingerprint"),
                 "SUBMITTED");
+    }
+
+    public static SqlFingerprint fingerprint(String sql) {
+        requireText(sql, "sql");
+        return new SqlFingerprint(sha256(sql), maskedSummary(sql));
     }
 
     public void recordCallback(QueryJob job, QueryCallback callback, boolean applied) {
@@ -59,23 +70,27 @@ public class QueryAuditService {
                 job,
                 EventType.QUERY_CALLBACK,
                 callback.eventId(),
-                callback.status().name() + (applied ? ":APPLIED" : ":DUPLICATE"));
+                callback.status().name() + ":ACCEPTED");
     }
 
-    public void recordDownload(QueryJob job) {
+    public void recordDownload(ResultAccessService.ValidatedDownload download, DownloadOutcome outcome) {
+        Objects.requireNonNull(download, "download");
         recordFingerprint(
-                Objects.requireNonNull(job, "job"),
+                download.tenantId(),
+                download.requesterId(),
+                download.queryId(),
+                download.attempt(),
                 EventType.QUERY_DOWNLOAD,
                 null,
-                "AUTHORIZED");
+                Objects.requireNonNull(outcome, "outcome").name());
     }
 
-    public void recordCancelled(QueryJob job) {
+    public void recordCancelled(QueryJob job, CancellationOutcome outcome) {
         recordFingerprint(
                 Objects.requireNonNull(job, "job"),
                 EventType.QUERY_CANCELLED,
                 null,
-                "CANCELLED");
+                Objects.requireNonNull(outcome, "outcome").name());
     }
 
     public List<AuditEvent> find(String tenantId, EventType eventType, UUID queryId, int limit) {
@@ -85,7 +100,7 @@ public class QueryAuditService {
         }
         StringBuilder sql = new StringBuilder("""
                 SELECT audit_id, tenant_id, requester_id, event_type, query_id,
-                       sql_sha256, sql_summary, detail, created_at
+                       attempt, sql_sha256, sql_summary, detail, created_at
                 FROM query_audit_event
                 WHERE tenant_id = ?
                 """);
@@ -109,6 +124,7 @@ public class QueryAuditService {
             String requesterId,
             EventType eventType,
             UUID queryId,
+            Integer attempt,
             UUID sourceEventId,
             String sql,
             String detail) {
@@ -119,8 +135,9 @@ public class QueryAuditService {
                 requesterId,
                 eventType,
                 queryId,
+                attempt,
                 sourceEventId,
-                new SqlFingerprint(sha256(sql), maskedSummary(sql)),
+                fingerprint(sql),
                 detail);
     }
 
@@ -129,25 +146,40 @@ public class QueryAuditService {
             EventType eventType,
             UUID sourceEventId,
             String detail) {
+        recordFingerprint(
+                job.tenantId(), job.requesterId(), job.queryId(), job.attempt(), eventType, sourceEventId, detail);
+    }
+
+    private void recordFingerprint(
+            String tenantId,
+            String requesterId,
+            UUID queryId,
+            int attempt,
+            EventType eventType,
+            UUID sourceEventId,
+            String detail) {
         List<SqlFingerprint> fingerprints = jdbc.query("""
                         SELECT sql_sha256, sql_summary
                         FROM query_audit_event
-                        WHERE tenant_id = ? AND query_id = ? AND event_type = 'QUERY_SUBMITTED'
+                        WHERE tenant_id = ? AND query_id = ? AND attempt = ?
+                          AND event_type = 'QUERY_SUBMITTED'
                         ORDER BY audit_id
                         LIMIT 1
                         """,
                 (resultSet, rowNumber) -> new SqlFingerprint(
                         resultSet.getString("sql_sha256"), resultSet.getString("sql_summary")),
-                job.tenantId(),
-                job.queryId());
+                tenantId,
+                queryId,
+                attempt);
         if (fingerprints.isEmpty()) {
             throw new IllegalStateException("Submitted query audit event is missing");
         }
         insert(
-                job.tenantId(),
-                job.requesterId(),
+                tenantId,
+                requesterId,
                 eventType,
-                job.queryId(),
+                queryId,
+                attempt,
                 sourceEventId,
                 fingerprints.get(0),
                 detail);
@@ -158,21 +190,25 @@ public class QueryAuditService {
             String requesterId,
             EventType eventType,
             UUID queryId,
+            Integer attempt,
             UUID sourceEventId,
             SqlFingerprint fingerprint,
             String detail) {
         try {
             jdbc.update("""
                             INSERT INTO query_audit_event (
-                                tenant_id, requester_id, event_type, query_id, source_event_id,
+                                tenant_id, requester_id, event_type, query_id, attempt,
+                                source_event_id, callback_event_id,
                                 sql_sha256, sql_summary, detail, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                     tenantId,
                     requesterId,
                     eventType.name(),
                     queryId,
-                    sourceEventId,
+                    attempt,
+                    eventType == EventType.QUERY_SUBMITTED ? sourceEventId : null,
+                    eventType == EventType.QUERY_CALLBACK ? sourceEventId : null,
                     fingerprint.sha256(),
                     fingerprint.summary(),
                     detail,
@@ -191,6 +227,7 @@ public class QueryAuditService {
                 resultSet.getString("requester_id"),
                 EventType.valueOf(resultSet.getString("event_type")),
                 resultSet.getObject("query_id", UUID.class),
+                resultSet.getObject("attempt", Integer.class),
                 resultSet.getString("sql_sha256"),
                 resultSet.getString("sql_summary"),
                 resultSet.getString("detail"),
@@ -250,8 +287,20 @@ public class QueryAuditService {
     }
 
     private static int skipBlockComment(String sql, int index) {
-        int end = sql.indexOf("*/", index);
-        return end < 0 ? sql.length() : end + 2;
+        int depth = 1;
+        while (index < sql.length() && depth > 0) {
+            if (index + 1 < sql.length() && sql.charAt(index) == '/' && sql.charAt(index + 1) == '*') {
+                depth++;
+                index += 2;
+            } else if (index + 1 < sql.length()
+                    && sql.charAt(index) == '*' && sql.charAt(index + 1) == '/') {
+                depth--;
+                index += 2;
+            } else {
+                index++;
+            }
+        }
+        return index;
     }
 
     private static int skipQuotedLiteral(String sql, int index) {
@@ -294,17 +343,15 @@ public class QueryAuditService {
     }
 
     private static int skipNumber(String sql, int index) {
-        boolean exponent = false;
         while (index < sql.length()) {
             char current = sql.charAt(index);
-            if (Character.isDigit(current) || current == '.') {
+            if (Character.isLetterOrDigit(current) || current == '_' || current == '.') {
                 index++;
-            } else if (!exponent && (current == 'e' || current == 'E')) {
-                exponent = true;
+            } else if ((current == '+' || current == '-')
+                    && index > 0
+                    && (sql.charAt(index - 1) == 'e' || sql.charAt(index - 1) == 'E'
+                        || sql.charAt(index - 1) == 'p' || sql.charAt(index - 1) == 'P')) {
                 index++;
-                if (index < sql.length() && (sql.charAt(index) == '+' || sql.charAt(index) == '-')) {
-                    index++;
-                }
             } else {
                 break;
             }
@@ -326,18 +373,34 @@ public class QueryAuditService {
         QUERY_CANCELLED
     }
 
+    public enum DownloadOutcome {
+        SUCCESS,
+        FAILED
+    }
+
+    public enum CancellationOutcome {
+        SUCCESS,
+        FAILED,
+        PARTIAL_FAILURE
+    }
+
     public record AuditEvent(
             long auditId,
             String tenantId,
             String requesterId,
             EventType eventType,
             UUID queryId,
+            Integer attempt,
             String sqlSha256,
             String sqlSummary,
             String detail,
             Instant createdAt) {
     }
 
-    private record SqlFingerprint(String sha256, String summary) {
+    public record SqlFingerprint(String sha256, String summary) {
+        public SqlFingerprint {
+            requireText(sha256, "sha256");
+            Objects.requireNonNull(summary, "summary");
+        }
     }
 }

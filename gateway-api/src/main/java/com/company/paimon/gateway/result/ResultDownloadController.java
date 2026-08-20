@@ -1,6 +1,6 @@
 package com.company.paimon.gateway.result;
 
-import org.springframework.core.io.FileSystemResource;
+import com.company.paimon.gateway.audit.QueryAuditService;
 import org.springframework.core.io.Resource;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
@@ -22,16 +22,20 @@ import java.util.Objects;
 public final class ResultDownloadController {
 
     private final ResultAccessService results;
+    private final QueryAuditService audit;
 
-    public ResultDownloadController(ResultAccessService results) {
+    public ResultDownloadController(ResultAccessService results, QueryAuditService audit) {
         this.results = Objects.requireNonNull(results, "results");
+        this.audit = Objects.requireNonNull(audit, "audit");
     }
 
     @GetMapping("/download")
     public ResponseEntity<Resource> download(@RequestParam String token) {
         try {
-            Path output = results.download(URI.create("http://gateway.invalid/api/query-results/download?token=" + token));
-            Resource resource = new FileSystemResource(output);
+            ResultAccessService.ValidatedDownload download = results.download(
+                    URI.create("http://gateway.invalid/api/query-results/download?token=" + token));
+            Path output = download.output();
+            Resource resource = new AuditedDownloadResource(download, audit);
             return ResponseEntity.ok()
                     .contentType(contentType(output))
                     .header(HttpHeaders.CONTENT_DISPOSITION,

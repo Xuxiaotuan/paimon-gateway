@@ -40,6 +40,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
@@ -92,11 +93,17 @@ class QueryLifecycleControllerMvcTest {
         String downloadUrl = JsonPath.read(grantResult.getResponse().getContentAsString(), "$.downloadUrl");
         URI grant = URI.create(downloadUrl);
         String token = grant.getRawQuery().substring("token=".length());
+        assertThat(downloadAudits(export.queryId())).isZero();
 
         mvc.perform(get(grant.getPath()).queryParam("token", token))
                 .andExpect(status().isOk())
                 .andExpect(content().contentType("text/csv"))
                 .andExpect(content().string("id\n1\n"));
+        assertThat(downloadAudits(export.queryId())).isOne();
+        assertThat(jdbc.queryForObject("""
+                        SELECT detail FROM query_audit_event
+                        WHERE query_id = ? AND event_type = 'QUERY_DOWNLOAD'
+                        """, String.class, export.queryId())).isEqualTo("SUCCESS");
     }
 
     @Test
@@ -106,6 +113,7 @@ class QueryLifecycleControllerMvcTest {
 
         mvc.perform(get("/api/queries/{queryId}/download", export.queryId()))
                 .andExpect(status().isForbidden());
+        assertThat(downloadAudits(export.queryId())).isZero();
     }
 
     @Test
@@ -119,8 +127,40 @@ class QueryLifecycleControllerMvcTest {
 
         assertThat(flink.cancelled).containsExactly(export.queryId());
         assertThat(export.output()).doesNotExist();
+        assertThat(cancelDetail(export.queryId())).isEqualTo("SUCCESS");
         mvc.perform(get(grant.getPath()).queryParam("token", grant.getRawQuery().substring("token=".length())))
                 .andExpect(status().isGone());
+    }
+
+    @Test
+    void cancellationPartialFailureIsAuditedWithoutTokenPathOrSql() throws Exception {
+        CompletedExport export = completeExport("cancel-partial-failure");
+        flink.failCancellation = true;
+
+        assertThatThrownBy(() -> mvc.perform(post("/api/queries/{queryId}/cancel", export.queryId())))
+                .hasRootCauseMessage("Flink CR deletion failed");
+
+        assertThat(cancelDetail(export.queryId())).isEqualTo("PARTIAL_FAILURE");
+        assertThat(jdbc.queryForList("""
+                        SELECT detail FROM query_audit_event
+                        WHERE query_id = ? AND event_type = 'QUERY_CANCELLED'
+                        """, export.queryId()).toString())
+                .doesNotContain(export.output().toString(), "token=", "job-secret", "SELECT");
+        assertThat(export.output()).doesNotExist();
+    }
+
+    @Test
+    void crossTenantCancellationIsForbiddenWithoutAudit() throws Exception {
+        CompletedExport export = completeExport("cancel-cross-tenant");
+        contexts.set(new TrustedRequestContext("tenant-b", "owner-a"));
+
+        mvc.perform(post("/api/queries/{queryId}/cancel", export.queryId()))
+                .andExpect(status().isForbidden());
+
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM query_audit_event
+                WHERE query_id = ? AND event_type = 'QUERY_CANCELLED'
+                """, Integer.class, export.queryId())).isZero();
     }
 
     private CompletedExport completeExport(String idempotencyKey) throws Exception {
@@ -141,6 +181,20 @@ class QueryLifecycleControllerMvcTest {
         callback(queryId, "RUNNING", submission.jobToken(), null);
         callback(queryId, "FINISHED", submission.jobToken(), output.toUri());
         return new CompletedExport(queryId, output);
+    }
+
+    private int downloadAudits(UUID queryId) {
+        return jdbc.queryForObject("""
+                SELECT COUNT(*) FROM query_audit_event
+                WHERE query_id = ? AND event_type = 'QUERY_DOWNLOAD'
+                """, Integer.class, queryId);
+    }
+
+    private String cancelDetail(UUID queryId) {
+        return jdbc.queryForObject("""
+                SELECT detail FROM query_audit_event
+                WHERE query_id = ? AND event_type = 'QUERY_CANCELLED'
+                """, String.class, queryId);
     }
 
     private void callback(UUID queryId, String status, String jobToken, URI resultPath) throws Exception {
@@ -261,6 +315,7 @@ class QueryLifecycleControllerMvcTest {
     static final class RecordingFlinkJobGateway implements FlinkJobGateway {
         private final List<FlinkSubmission> submissions = new ArrayList<>();
         private final List<UUID> cancelled = new ArrayList<>();
+        private boolean failCancellation;
 
         @Override
         public void submit(QueryJob job, String resultPath, String jobToken) {
@@ -270,11 +325,15 @@ class QueryLifecycleControllerMvcTest {
         @Override
         public void cancel(QueryJob job) {
             cancelled.add(job.queryId());
+            if (failCancellation) {
+                throw new IllegalStateException("Flink CR deletion failed");
+            }
         }
 
         void clear() {
             submissions.clear();
             cancelled.clear();
+            failCancellation = false;
         }
     }
 

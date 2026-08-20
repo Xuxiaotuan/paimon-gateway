@@ -94,7 +94,7 @@ public final class ResultAccessService {
         return new DownloadGrant(URI.create(downloadBaseUri + "?token=" + token), expiresAt);
     }
 
-    public Path download(URI url) {
+    public ValidatedDownload download(URI url) {
         Objects.requireNonNull(url, "url");
         String token = token(url);
         try {
@@ -116,7 +116,13 @@ public final class ResultAccessService {
             if (!Files.isRegularFile(output)) {
                 throw new IllegalStateException("Result is unavailable");
             }
-            return output;
+            return new ValidatedDownload(
+                    output,
+                    result.queryId(),
+                    result.attempt(),
+                    result.tenantId(),
+                    result.requesterId(),
+                    result.size());
         } catch (SecurityException | IllegalStateException failure) {
             throw failure;
         } catch (IllegalArgumentException failure) {
@@ -126,6 +132,32 @@ public final class ResultAccessService {
 
     public void revoke(UUID queryId, int attempt) {
         results.revoke(Objects.requireNonNull(queryId, "queryId"), attempt, clock.instant());
+    }
+
+    public record ValidatedDownload(
+            Path output,
+            UUID queryId,
+            int attempt,
+            String tenantId,
+            String requesterId,
+            long size) {
+
+        public ValidatedDownload {
+            Objects.requireNonNull(output, "output");
+            Objects.requireNonNull(queryId, "queryId");
+            if (attempt < 0) {
+                throw new IllegalArgumentException("attempt must not be negative");
+            }
+            if (tenantId == null || tenantId.isBlank()) {
+                throw new IllegalArgumentException("tenantId must not be blank");
+            }
+            if (requesterId == null || requesterId.isBlank()) {
+                throw new IllegalArgumentException("requesterId must not be blank");
+            }
+            if (size <= 0) {
+                throw new IllegalArgumentException("size must be positive");
+            }
+        }
     }
 
     private ResultRecord current(UUID queryId, int attempt) {

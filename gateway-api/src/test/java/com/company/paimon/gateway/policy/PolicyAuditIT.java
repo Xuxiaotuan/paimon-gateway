@@ -4,6 +4,7 @@ import com.company.paimon.gateway.GatewayApplication;
 import com.company.paimon.gateway.audit.QueryAuditService;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.job.InMemoryQueryJobTransitionStore;
+import com.company.paimon.gateway.job.QueryCallback;
 import com.company.paimon.gateway.job.QueryJob;
 import com.company.paimon.gateway.job.QueryStatus;
 import com.company.paimon.gateway.job.QuerySubmissionService;
@@ -25,6 +26,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -41,6 +43,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -127,14 +135,91 @@ class PolicyAuditIT {
 
         jdbc.update("""
                         INSERT INTO query_audit_event (
-                            tenant_id, requester_id, event_type, query_id, source_event_id,
+                            tenant_id, requester_id, event_type, query_id, attempt, source_event_id,
                             sql_sha256, sql_summary, detail, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                "tenant-a", "owner-a", "QUERY_SUBMITTED", UUID.randomUUID(), null,
+                "tenant-a", "owner-a", "QUERY_SUBMITTED", UUID.randomUUID(), 0, null,
                 "0".repeat(64), "SELECT ?", "submitted", Instant.parse("2026-08-20T01:00:00Z"));
 
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM query_audit_event", Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void v4ScopesCallbackAuditUniquenessToQueryAttemptAndEvent() {
+        UUID eventId = UUID.randomUUID();
+        UUID firstQuery = UUID.randomUUID();
+        UUID secondQuery = UUID.randomUUID();
+
+        insertCallbackAudit(firstQuery, 0, eventId);
+        insertCallbackAudit(secondQuery, 0, eventId);
+        insertCallbackAudit(firstQuery, 1, eventId);
+
+        assertThatThrownBy(() -> insertCallbackAudit(firstQuery, 0, eventId))
+                .isInstanceOf(DuplicateKeyException.class);
+        assertThat(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM query_audit_event WHERE event_type = 'QUERY_CALLBACK'",
+                Integer.class)).isEqualTo(3);
+        assertThatThrownBy(() -> jdbc.update("""
+                                INSERT INTO query_audit_event (
+                                    tenant_id, requester_id, event_type, query_id, attempt, callback_event_id,
+                                    sql_sha256, sql_summary, detail, created_at)
+                                VALUES (?, ?, 'QUERY_CALLBACK', ?, NULL, ?, ?, ?, ?, ?)
+                                """,
+                        "tenant-a", "owner-a", UUID.randomUUID(), UUID.randomUUID(),
+                        "0".repeat(64), "SELECT ?", "RUNNING:ACCEPTED",
+                        Instant.parse("2026-08-20T01:00:00Z")))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void callbackAuditApiUsesQueryAttemptEventTupleAndReusedEventIdsRemainIndependent() {
+        UUID sharedEventId = UUID.randomUUID();
+        UUID firstQueryId = UUID.randomUUID();
+        QueryJob firstAttempt = auditJob(firstQueryId, 0);
+        QueryJob secondJob = auditJob(UUID.randomUUID(), 0);
+        QueryJob retryAttempt = auditJob(firstQueryId, 1);
+        for (QueryJob job : List.of(firstAttempt, secondJob, retryAttempt)) {
+            audit.recordSubmitted(job, "SELECT id FROM orders WHERE secret = 'tuple-secret'");
+            audit.recordCallback(
+                    job,
+                    new QueryCallback(job.queryId(), job.attempt(), sharedEventId, QueryStatus.RUNNING, "job-token"),
+                    true);
+        }
+        audit.recordCallback(
+                firstAttempt,
+                new QueryCallback(firstQueryId, 0, sharedEventId, QueryStatus.RUNNING, "job-token"),
+                false);
+
+        ResponseEntity<JsonNode> response = rest.getForEntity(
+                "/api/audit?eventType=QUERY_CALLBACK&limit=100", JsonNode.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(response.getBody()).hasSize(3);
+        assertThat(response.getBody()).anySatisfy(event -> {
+            assertThat(event.path("queryId").asText()).isEqualTo(firstQueryId.toString());
+            assertThat(event.path("attempt").asInt(-1)).isZero();
+        });
+        assertThat(response.getBody()).anySatisfy(event -> {
+            assertThat(event.path("queryId").asText()).isEqualTo(firstQueryId.toString());
+            assertThat(event.path("attempt").asInt(-1)).isEqualTo(1);
+        });
+    }
+
+    @Test
+    void callbackEventIdEqualToQueryIdDoesNotCollideWithSubmittedAuditIdentity() {
+        QueryJob job = auditJob(UUID.randomUUID(), 0);
+        audit.recordSubmitted(job, "SELECT id FROM orders");
+
+        audit.recordCallback(
+                job,
+                new QueryCallback(job.queryId(), job.attempt(), job.queryId(), QueryStatus.RUNNING, "job-token"),
+                true);
+
+        assertThat(audit.find("tenant-a", QueryAuditService.EventType.QUERY_SUBMITTED, job.queryId(), 100))
+                .hasSize(1);
+        assertThat(audit.find("tenant-a", QueryAuditService.EventType.QUERY_CALLBACK, job.queryId(), 100))
+                .hasSize(1);
     }
 
     @Test
@@ -212,6 +297,45 @@ class PolicyAuditIT {
         assertThat(policies.current("tenant-b"))
                 .containsExactly(new TablePolicyService.VersionedPolicy(
                         "sales.reporting.orders", false, true, false, java.util.List.of(), 1));
+    }
+
+    @Test
+    void concurrentPolicyCreateAllowsExactlyOneVersionWinner() throws Exception {
+        TrustedRequestContext owner = new TrustedRequestContext("tenant-a", "owner-a");
+
+        List<PolicyWriteOutcome> outcomes = concurrentPolicyWrites(() -> policies.put(
+                owner,
+                "sales",
+                "reporting",
+                "orders",
+                0,
+                new TablePolicyService.PolicyDefinition(true, false, false, List.of())));
+
+        assertThat(outcomes).extracting(PolicyWriteOutcome::success).containsExactlyInAnyOrder(true, false);
+        assertThat(outcomes).filteredOn(PolicyWriteOutcome::success)
+                .extracting(outcome -> outcome.policy().version()).containsExactly(1L);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM table_policy_version", Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentPolicyUpdateAllowsExactlyOneVersionWinner() throws Exception {
+        TrustedRequestContext owner = new TrustedRequestContext("tenant-a", "owner-a");
+        policies.put(owner, "sales", "reporting", "orders", 0,
+                new TablePolicyService.PolicyDefinition(true, false, false, List.of()));
+
+        List<PolicyWriteOutcome> outcomes = concurrentPolicyWrites(() -> policies.put(
+                owner,
+                "sales",
+                "reporting",
+                "orders",
+                1,
+                new TablePolicyService.PolicyDefinition(true, true, false, List.of())));
+
+        assertThat(outcomes).extracting(PolicyWriteOutcome::success).containsExactlyInAnyOrder(true, false);
+        assertThat(outcomes).filteredOn(PolicyWriteOutcome::success)
+                .extracting(outcome -> outcome.policy().version()).containsExactly(2L);
+        assertThat(jdbc.queryForList(
+                "SELECT version FROM table_policy_version ORDER BY version", Long.class)).containsExactly(1L, 2L);
     }
 
     @Test
@@ -340,6 +464,29 @@ class PolicyAuditIT {
     }
 
     @Test
+    void auditMasksNestedCommentsAndPostgresqlPrefixedNumericLiteralsInStorageAndApi() {
+        String sql = "SELECT 0x736563726574, 0b1010_1111, 0o755_123, 1_234.5_6e7_8 "
+                + "/* outer-secret /* nested-secret */ trailing-secret */ FROM sales.reporting.orders";
+
+        audit.recordRejected(
+                new TrustedRequestContext("tenant-a", "owner-a"),
+                sql,
+                "MALFORMED_SQL");
+
+        QueryAuditService.AuditEvent stored = audit.find("tenant-a", null, null, 100).get(0);
+        assertThat(stored.sqlSummary())
+                .isEqualTo("SELECT ?, ?, ?, ? FROM sales.reporting.orders")
+                .doesNotContain("736563726574", "1010_1111", "755_123", "1_234", "trailing-secret");
+        assertThat(jdbc.queryForMap("SELECT * FROM query_audit_event").values().toString())
+                .doesNotContain(sql, "736563726574", "1010_1111", "755_123", "trailing-secret");
+
+        ResponseEntity<JsonNode> response = rest.getForEntity("/api/audit", JsonNode.class);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(response.getBody().toString())
+                .doesNotContain(sql, "736563726574", "1010_1111", "755_123", "trailing-secret");
+    }
+
+    @Test
     void auditApiFiltersWithinTrustedTenantAndHasNoMutationRoute() {
         UUID queryId = UUID.randomUUID();
         insertAuditEvent("tenant-a", "owner-a", "QUERY_SUBMITTED", queryId, 1);
@@ -426,6 +573,75 @@ class PolicyAuditIT {
         assertThat(events.get(0).requesterId()).isEqualTo("owner-a");
         assertThat(events.get(0).sqlSummary())
                 .isEqualTo("SELECT id FROM orders WHERE dt = ?");
+    }
+
+    @Test
+    void idempotencyKeyRejectsDifferentOriginalSqlWithoutChangingOriginalAudit() {
+        policies.put(
+                new TrustedRequestContext("tenant-a", "owner-a"),
+                "sales",
+                "reporting",
+                "orders",
+                0,
+                new TablePolicyService.PolicyDefinition(true, false, false, List.of()));
+        String firstSql = "SELECT id FROM orders WHERE region = 'first-secret'";
+        String secondSql = "SELECT id FROM orders WHERE region = 'second-secret'";
+
+        ResponseEntity<JsonNode> first = submitQuery("immutable-key", Map.of(
+                "intent", "PREVIEW",
+                "catalog", "sales",
+                "schema", "reporting",
+                "sql", firstSql,
+                "exportFormat", "CSV"));
+        ResponseEntity<JsonNode> conflict = submitQuery("immutable-key", Map.of(
+                "intent", "PREVIEW",
+                "catalog", "sales",
+                "schema", "reporting",
+                "sql", secondSql,
+                "exportFormat", "CSV"));
+
+        assertThat(first.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        List<QueryAuditService.AuditEvent> submitted = audit.find(
+                "tenant-a", QueryAuditService.EventType.QUERY_SUBMITTED, null, 100);
+        assertThat(submitted).hasSize(1);
+        assertThat(submitted.get(0).queryId().toString()).isEqualTo(first.getBody().path("queryId").asText());
+        assertThat(submitted.get(0).sqlSha256())
+                .isEqualTo("63abd0589c5574db38409242d18abdf38c33e1b5fd4da071ce7dcfcaf8fc86c0");
+        assertThat(submitted.get(0).sqlSummary()).doesNotContain("first-secret", "second-secret");
+    }
+
+    @Test
+    void idempotencyKeyRejectsChangedServerPolicySnapshot() {
+        TrustedRequestContext owner = new TrustedRequestContext("tenant-a", "owner-a");
+        policies.put(
+                owner,
+                "sales",
+                "reporting",
+                "orders",
+                0,
+                new TablePolicyService.PolicyDefinition(true, false, false, List.of()));
+        Map<String, Object> request = Map.of(
+                "intent", "PREVIEW",
+                "catalog", "sales",
+                "schema", "reporting",
+                "sql", "SELECT id FROM orders",
+                "exportFormat", "CSV");
+
+        ResponseEntity<JsonNode> first = submitQuery("policy-snapshot-key", request);
+        policies.put(
+                owner,
+                "sales",
+                "reporting",
+                "orders",
+                1,
+                new TablePolicyService.PolicyDefinition(true, true, false, List.of()));
+        ResponseEntity<JsonNode> conflict = submitQuery("policy-snapshot-key", request);
+
+        assertThat(first.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(audit.find("tenant-a", QueryAuditService.EventType.QUERY_SUBMITTED, null, 100))
+                .hasSize(1);
     }
 
     @Test
@@ -520,13 +736,19 @@ class PolicyAuditIT {
                 "/api/queries/" + queryId + "/download", JsonNode.class);
         assertThat(grant.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(grant.getBody().path("downloadUrl").asText()).contains("token=");
+        URI download = URI.create(grant.getBody().path("downloadUrl").asText());
+        ResponseEntity<String> transfer = rest.getForEntity(
+                download.getPath() + "?" + download.getRawQuery(), String.class);
+        assertThat(transfer.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(transfer.getBody()).isEqualTo("id\n1\n");
         assertThat(rest.postForEntity(
                 "/api/queries/" + queryId + "/cancel", null, Void.class).getStatusCode())
                 .isEqualTo(HttpStatus.ACCEPTED);
 
         ResponseEntity<JsonNode> regressive = callback(
                 queryId, UUID.randomUUID(), "RUNNING", jobToken, null);
-        assertThat(regressive.getStatusCode().is5xxServerError()).isTrue();
+        assertThat(regressive.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(regressive.getBody().path("applied").asBoolean()).isFalse();
         assertThat(jobs.find(queryId, 0).status()).isEqualTo(QueryStatus.FINISHED);
 
         List<QueryAuditService.AuditEvent> callbacks = audit.find(
@@ -537,9 +759,11 @@ class PolicyAuditIT {
         assertThat(audit.find(
                 "tenant-b", QueryAuditService.EventType.QUERY_CALLBACK, queryId, 100)).isEmpty();
         assertThat(audit.find(
-                "tenant-a", QueryAuditService.EventType.QUERY_DOWNLOAD, queryId, 100)).hasSize(1);
+                "tenant-a", QueryAuditService.EventType.QUERY_DOWNLOAD, queryId, 100))
+                .singleElement().extracting(QueryAuditService.AuditEvent::detail).isEqualTo("SUCCESS");
         assertThat(audit.find(
-                "tenant-a", QueryAuditService.EventType.QUERY_CANCELLED, queryId, 100)).hasSize(1);
+                "tenant-a", QueryAuditService.EventType.QUERY_CANCELLED, queryId, 100))
+                .singleElement().extracting(QueryAuditService.AuditEvent::detail).isEqualTo("SUCCESS");
 
         List<QueryAuditService.AuditEvent> allEvents = audit.find("tenant-a", null, queryId, 100);
         assertThat(allEvents).extracting(QueryAuditService.AuditEvent::sqlSha256).containsOnly(
@@ -588,19 +812,39 @@ class PolicyAuditIT {
             int sequence) {
         jdbc.update("""
                         INSERT INTO query_audit_event (
-                            tenant_id, requester_id, event_type, query_id, source_event_id,
+                            tenant_id, requester_id, event_type, query_id, attempt, source_event_id,
                             sql_sha256, sql_summary, detail, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                 tenantId,
                 requesterId,
                 eventType,
                 queryId,
+                queryId == null ? null : 0,
                 null,
                 "0".repeat(64),
                 "SELECT ?",
                 "test-event",
                 Instant.parse("2026-08-20T01:00:00Z").plusSeconds(sequence));
+    }
+
+    private void insertCallbackAudit(UUID queryId, int attempt, UUID eventId) {
+        jdbc.update("""
+                        INSERT INTO query_audit_event (
+                            tenant_id, requester_id, event_type, query_id, attempt, callback_event_id,
+                            sql_sha256, sql_summary, detail, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                "tenant-a",
+                "owner-a",
+                "QUERY_CALLBACK",
+                queryId,
+                attempt,
+                eventId,
+                "0".repeat(64),
+                "SELECT ?",
+                "RUNNING:ACCEPTED",
+                Instant.parse("2026-08-20T01:00:00Z"));
     }
 
     private ResponseEntity<JsonNode> putPolicy(String ifMatch, Map<String, Object> body) {
@@ -632,6 +876,57 @@ class PolicyAuditIT {
                 "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
                 Integer.class,
                 tableName) == 1;
+    }
+
+    private static QueryJob auditJob(UUID queryId, int attempt) {
+        Instant now = Instant.parse("2026-08-20T01:00:00Z");
+        return new QueryJob(
+                queryId,
+                attempt,
+                QueryStatus.SUBMITTED,
+                "PREVIEW",
+                "owner-a",
+                "tenant-a",
+                "{}",
+                "sales",
+                "reporting",
+                "SELECT id FROM orders LIMIT 100",
+                null,
+                now,
+                now,
+                "CSV");
+    }
+
+    private List<PolicyWriteOutcome> concurrentPolicyWrites(
+            Callable<TablePolicyService.VersionedPolicy> write) throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            Callable<PolicyWriteOutcome> contender = () -> {
+                ready.countDown();
+                if (!start.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Timed out waiting for concurrent policy write");
+                }
+                try {
+                    return new PolicyWriteOutcome(true, write.call());
+                } catch (TablePolicyService.PolicyVersionConflictException conflict) {
+                    return new PolicyWriteOutcome(false, null);
+                }
+            };
+            Future<PolicyWriteOutcome> first = executor.submit(contender);
+            Future<PolicyWriteOutcome> second = executor.submit(contender);
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            return List.of(first.get(5, TimeUnit.SECONDS), second.get(5, TimeUnit.SECONDS));
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private record PolicyWriteOutcome(boolean success, TablePolicyService.VersionedPolicy policy) {
     }
 
     @TestConfiguration

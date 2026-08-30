@@ -1,7 +1,10 @@
 package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.audit.QueryAuditService;
+import com.company.paimon.gateway.execution.ExecutionBackend;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -19,6 +22,16 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     private final Map<QueryJobIdentity, DispatchState> dispatches = new HashMap<>();
     private final Map<QueryJobIdentity, Instant> reconciliationAfter = new HashMap<>();
     private final Map<QueryJobIdentity, Instant> reconciliationLeases = new HashMap<>();
+    private final Map<QueryJobIdentity, ExecutionLease> executionLeases = new HashMap<>();
+    private final Clock databaseClock;
+
+    public InMemoryQueryJobTransitionStore() {
+        this(Clock.systemUTC());
+    }
+
+    public InMemoryQueryJobTransitionStore(Clock databaseClock) {
+        this.databaseClock = Objects.requireNonNull(databaseClock, "databaseClock");
+    }
 
     public synchronized void save(QueryJob job) {
         QueryJobIdentity identity = QueryJobIdentity.from(job);
@@ -202,7 +215,9 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     }
 
     @Override
-    public synchronized List<QueryJob> claimReconciliation(Instant now, Instant leaseUntil, int limit) {
+    public synchronized List<QueryJob> claimReconciliation(
+            ExecutionBackend backend, Instant now, Instant leaseUntil, int limit) {
+        Objects.requireNonNull(backend, "backend");
         Objects.requireNonNull(now, "now");
         Objects.requireNonNull(leaseUntil, "leaseUntil");
         if (!leaseUntil.isAfter(now)) {
@@ -212,6 +227,7 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
             throw new IllegalArgumentException("limit must be between 1 and 500");
         }
         List<QueryJob> claimed = jobs.entrySet().stream()
+                .filter(entry -> entry.getValue().executionBackend() == backend)
                 .filter(entry -> entry.getValue().status() == QueryStatus.SUBMITTED
                         || entry.getValue().status() == QueryStatus.RUNNING)
                 .filter(entry -> !reconciliationAfter.get(entry.getKey()).isAfter(now))
@@ -238,6 +254,138 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
         if (current != null && (current.status() == QueryStatus.SUBMITTED || current.status() == QueryStatus.RUNNING)) {
             reconciliationAfter.put(identity, nextAttemptAt);
             reconciliationLeases.remove(identity);
+        }
+    }
+
+    @Override
+    public synchronized boolean claimExecutionLease(QueryJob job, String owner, Duration leaseDuration) {
+        Objects.requireNonNull(job, "job");
+        requireOwner(owner);
+        requirePositiveDuration(leaseDuration);
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        QueryJob current = jobs.get(identity);
+        if (current == null || current.executionBackend() != job.executionBackend()
+                || (current.status() != QueryStatus.SUBMITTED && current.status() != QueryStatus.RUNNING)) {
+            return false;
+        }
+        Instant now = databaseClock.instant();
+        ExecutionLease lease = executionLeases.get(identity);
+        if (lease != null && (lease.owner().equals(owner) || lease.leaseUntil().isAfter(now))) {
+            return false;
+        }
+        executionLeases.put(identity, new ExecutionLease(owner, now.plus(leaseDuration)));
+        return true;
+    }
+
+    @Override
+    public synchronized boolean renewExecutionLease(QueryJob job, String owner, Duration leaseDuration) {
+        Objects.requireNonNull(job, "job");
+        requireOwner(owner);
+        requirePositiveDuration(leaseDuration);
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        QueryJob current = jobs.get(identity);
+        ExecutionLease lease = executionLeases.get(identity);
+        Instant now = databaseClock.instant();
+        if (current == null || (current.status() != QueryStatus.SUBMITTED && current.status() != QueryStatus.RUNNING)
+                || lease == null || !lease.owner().equals(owner) || !lease.leaseUntil().isAfter(now)) {
+            return false;
+        }
+        executionLeases.put(identity, new ExecutionLease(owner, now.plus(leaseDuration)));
+        return true;
+    }
+
+    @Override
+    public synchronized boolean lockValidExecutionLease(QueryJob job, String owner) {
+        Objects.requireNonNull(job, "job");
+        requireOwner(owner);
+        QueryJob current = jobs.get(QueryJobIdentity.from(job));
+        ExecutionLease lease = executionLeases.get(QueryJobIdentity.from(job));
+        return current != null
+                && current.executionBackend() == job.executionBackend()
+                && lease != null
+                && lease.owner().equals(owner)
+                && lease.leaseUntil().isAfter(databaseClock.instant());
+    }
+
+    @Override
+    public synchronized void releaseExecutionLease(QueryJob job, String owner) {
+        Objects.requireNonNull(job, "job");
+        requireOwner(owner);
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        ExecutionLease lease = executionLeases.get(identity);
+        if (lease != null && lease.owner().equals(owner)) {
+            executionLeases.remove(identity);
+        }
+    }
+
+    @Override
+    public synchronized void expireExecutionLease(QueryJob job, String owner) {
+        Objects.requireNonNull(job, "job");
+        requireOwner(owner);
+        QueryJobIdentity identity = QueryJobIdentity.from(job);
+        ExecutionLease lease = executionLeases.get(identity);
+        if (lease != null && lease.owner().equals(owner)) {
+            executionLeases.put(identity, new ExecutionLease(owner, databaseClock.instant()));
+        }
+    }
+
+    @Override
+    public synchronized List<QueryJob> claimExpiredExecutionLeases(
+            ExecutionBackend backend, String owner, Duration leaseDuration, int limit) {
+        Objects.requireNonNull(backend, "backend");
+        requireOwner(owner);
+        requirePositiveDuration(leaseDuration);
+        if (limit <= 0 || limit > 500) {
+            throw new IllegalArgumentException("limit must be between 1 and 500");
+        }
+        Instant now = databaseClock.instant();
+        List<QueryJob> claimed = executionLeases.entrySet().stream()
+                .filter(entry -> !entry.getValue().leaseUntil().isAfter(now))
+                .filter(entry -> !entry.getValue().owner().equals(owner))
+                .filter(entry -> {
+                    QueryJob current = jobs.get(entry.getKey());
+                    return current != null && current.executionBackend() == backend
+                            && (current.status() == QueryStatus.SUBMITTED
+                            || current.status() == QueryStatus.RUNNING);
+                })
+                .sorted(Comparator.comparing((Map.Entry<QueryJobIdentity, ExecutionLease> entry) ->
+                                entry.getValue().leaseUntil())
+                        .thenComparing(entry -> entry.getKey().queryId())
+                        .thenComparingInt(entry -> entry.getKey().attempt()))
+                .limit(limit)
+                .map(entry -> jobs.get(entry.getKey()))
+                .toList();
+        claimed.forEach(job -> executionLeases.put(
+                QueryJobIdentity.from(job), new ExecutionLease(owner, now.plus(leaseDuration))));
+        return claimed;
+    }
+
+    @Override
+    public synchronized boolean hasActiveExecutionJobs(ExecutionBackend backend) {
+        Objects.requireNonNull(backend, "backend");
+        return jobs.values().stream().anyMatch(job -> job.executionBackend() == backend
+                && (job.status() == QueryStatus.SUBMITTED || job.status() == QueryStatus.RUNNING));
+    }
+
+    @Override
+    public synchronized boolean hasOwnerlessActiveExecutionJobs(ExecutionBackend backend) {
+        Objects.requireNonNull(backend, "backend");
+        return jobs.entrySet().stream().anyMatch(entry -> entry.getValue().executionBackend() == backend
+                && (entry.getValue().status() == QueryStatus.SUBMITTED
+                || entry.getValue().status() == QueryStatus.RUNNING)
+                && !executionLeases.containsKey(entry.getKey()));
+    }
+
+    private static void requireOwner(String owner) {
+        if (owner == null || owner.isBlank()) {
+            throw new IllegalArgumentException("owner must not be blank");
+        }
+    }
+
+    private static void requirePositiveDuration(Duration leaseDuration) {
+        Objects.requireNonNull(leaseDuration, "leaseDuration");
+        if (leaseDuration.isZero() || leaseDuration.isNegative()) {
+            throw new IllegalArgumentException("leaseDuration must be positive");
         }
     }
 
@@ -338,6 +486,9 @@ public final class InMemoryQueryJobTransitionStore implements QueryJobStore {
     }
 
     private record ClaimedSubmission(QueryJobIdentity jobIdentity, SubmissionIdentity submissionIdentity) {
+    }
+
+    private record ExecutionLease(String owner, Instant leaseUntil) {
     }
 
     private enum DispatchState {

@@ -5,8 +5,13 @@ spring:
     password:
 
 gateway:
+  execution:
+    preview-backend: flink
   auth:
     enabled: false
+
+pekko:
+  enabled: false
 
 flink:
   recovery-enabled: false

@@ -113,9 +113,9 @@ class MetadataServiceTest {
                 .willReturn(aResponse()
                         .withHeader("Content-Type", "application/json")
                         .withBody("""
-                                {"code":0,"catalogs":[
-                                  {"name":"sales","properties":{"password":"secret-value"}},
-                                  {"name":"restricted","properties":{"access-key":"do-not-return"}}
+                                {"code":0,"identifiers":[
+                                  {"namespace":["main"],"name":"sales"},
+                                  {"namespace":["main"],"name":"restricted"}
                                 ]}
                                 """)));
     }

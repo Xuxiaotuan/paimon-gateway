@@ -1,7 +1,9 @@
 package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.audit.QueryAuditService;
+import com.company.paimon.gateway.execution.ExecutionBackend;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
@@ -21,9 +23,26 @@ public interface QueryJobStore extends QueryJobTransitionStore {
 
     QueryJob findOwned(UUID queryId, int attempt, String tenantId, String requesterId);
 
-    List<QueryJob> claimReconciliation(Instant now, Instant leaseUntil, int limit);
+    List<QueryJob> claimReconciliation(ExecutionBackend backend, Instant now, Instant leaseUntil, int limit);
 
     void deferReconciliation(QueryJob job, Instant nextAttemptAt);
+
+    boolean claimExecutionLease(QueryJob job, String owner, Duration leaseDuration);
+
+    boolean renewExecutionLease(QueryJob job, String owner, Duration leaseDuration);
+
+    boolean lockValidExecutionLease(QueryJob job, String owner);
+
+    void releaseExecutionLease(QueryJob job, String owner);
+
+    void expireExecutionLease(QueryJob job, String owner);
+
+    List<QueryJob> claimExpiredExecutionLeases(
+            ExecutionBackend backend, String owner, Duration leaseDuration, int limit);
+
+    boolean hasActiveExecutionJobs(ExecutionBackend backend);
+
+    boolean hasOwnerlessActiveExecutionJobs(ExecutionBackend backend);
 
     List<QueryJob> pendingDispatches(Instant now, int limit);
 

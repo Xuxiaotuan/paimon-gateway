@@ -14,7 +14,7 @@ public final class RuntimeDescriptorSettings {
     public RuntimeDescriptorSettings(
             @Value("${gravitino.base-url:http://localhost:8090}") String gravitinoUrl,
             @Value("${gravitino.metalake:default}") String metalake,
-            @Value("${runtime-descriptor.max-rows:100}") int maxRows,
+            @Value("${runtime-descriptor.max-rows:1000}") int maxRows,
             @Value("${runtime-descriptor.callback-url:http://localhost:8080/internal/query-events}") String callbackUrl) {
         this.gravitinoUrl = requireText(gravitinoUrl, "gravitinoUrl");
         this.metalake = requireText(metalake, "metalake");
@@ -27,7 +27,7 @@ public final class RuntimeDescriptorSettings {
 
     static RuntimeDescriptorSettings defaults() {
         return new RuntimeDescriptorSettings(
-                "http://localhost:8090", "default", 100, "http://localhost:8080/internal/query-events");
+                "http://localhost:8090", "default", 1_000, "http://localhost:8080/internal/query-events");
     }
 
     String gravitinoUrl() {

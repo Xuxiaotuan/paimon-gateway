@@ -1,9 +1,15 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import { RouterView, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
 const router = useRouter()
+const mobileNavOpen = ref(false)
+
+function closeMobileNavigation() {
+  mobileNavOpen.value = false
+}
 
 async function logout() {
   auth.logout()
@@ -14,57 +20,228 @@ async function logout() {
 <template>
   <div class="app-shell">
     <a class="skip-link" href="#main-content">跳到主要内容</a>
-    <header>
-      <RouterLink class="brand" to="/dashboard">Paimon Gateway</RouterLink>
-      <div class="identity">
-        <span>{{ auth.identity?.requesterId }}</span>
-        <span class="tenant">{{ auth.identity?.tenantId }}</span>
+
+    <header class="mobile-header">
+      <RouterLink class="mobile-brand" to="/dashboard" @click="closeMobileNavigation">
+        <span aria-hidden="true">PG</span>
+        Paimon Gateway
+      </RouterLink>
+      <button
+        type="button"
+        class="menu-toggle"
+        :aria-expanded="mobileNavOpen"
+        aria-controls="primary-navigation"
+        :aria-label="mobileNavOpen ? '关闭主导航' : '打开主导航'"
+        @click="mobileNavOpen = !mobileNavOpen"
+      >
+        <span aria-hidden="true">{{ mobileNavOpen ? '×' : '☰' }}</span>
+      </button>
+    </header>
+
+    <aside class="shell-rail">
+      <RouterLink class="brand" to="/dashboard" @click="closeMobileNavigation">
+        <span class="brand-mark" aria-hidden="true">PG</span>
+        <span><strong>Paimon</strong><small>Query Gateway</small></span>
+      </RouterLink>
+
+      <nav
+        id="primary-navigation"
+        class="primary-nav"
+        aria-label="主导航"
+        :data-mobile-open="String(mobileNavOpen)"
+      >
+        <p>查询操作</p>
+        <RouterLink data-code="OV" to="/dashboard" @click="closeMobileNavigation">Dashboard</RouterLink>
+        <RouterLink data-code="JB" to="/jobs" @click="closeMobileNavigation">任务</RouterLink>
+        <RouterLink data-code="MD" to="/metadata" @click="closeMobileNavigation">元数据</RouterLink>
+        <RouterLink class="query-link" data-code="SQL" to="/sql" @click="closeMobileNavigation">SQL 工作台</RouterLink>
+        <p>治理与追踪</p>
+        <RouterLink data-code="PL" to="/policies" @click="closeMobileNavigation">策略</RouterLink>
+        <RouterLink data-code="AU" to="/audit" @click="closeMobileNavigation">审计</RouterLink>
+      </nav>
+
+      <div class="rail-footer" :data-mobile-open="String(mobileNavOpen)">
+        <div class="identity-copy">
+          <span>{{ auth.identity?.requesterId }}</span>
+          <small>{{ auth.identity?.tenantId }}</small>
+        </div>
         <button type="button" @click="logout">退出登录</button>
       </div>
-    </header>
-    <div class="workspace">
-      <nav aria-label="主导航">
-        <RouterLink to="/dashboard">Dashboard</RouterLink>
-        <RouterLink to="/jobs">任务</RouterLink>
-        <RouterLink to="/metadata">元数据</RouterLink>
-        <RouterLink to="/sql">SQL 工作台</RouterLink>
-        <RouterLink to="/policies">策略</RouterLink>
-        <RouterLink to="/audit">审计</RouterLink>
-      </nav>
-      <main id="main-content"><RouterView /></main>
-    </div>
+    </aside>
+
+    <main id="main-content"><RouterView /></main>
   </div>
 </template>
 
 <style scoped>
-.app-shell { min-height: 100vh; background: #f4f7fa; }
-.skip-link { position: fixed; z-index: 10; top: .5rem; left: .5rem; transform: translateY(-150%); border-radius: .35rem; padding: .5rem .75rem; color: white; background: #102f35; }
+.app-shell {
+  min-height: 100dvh;
+  background: var(--color-paper);
+}
+
+.skip-link {
+  position: fixed;
+  z-index: 20;
+  inset-block-start: var(--space-2xs);
+  inset-inline-start: var(--space-2xs);
+  transform: translateY(-160%);
+  border-radius: var(--radius-input);
+  padding: var(--space-2xs) var(--space-xs);
+  color: var(--color-accent-ink);
+  background: var(--color-ink);
+  font-weight: 700;
+}
 .skip-link:focus { transform: translateY(0); }
-header {
+
+.mobile-header {
   min-height: 4rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
-  padding: 0 1.5rem;
-  color: white;
-  background: #102f35;
+  gap: var(--space-sm);
+  padding: var(--space-2xs) var(--space-sm);
+  border-block-end: var(--rule-hair) solid var(--color-rule);
+  color: var(--color-ink);
+  background: var(--color-surface);
 }
-.brand { color: white; font-weight: 800; text-decoration: none; }
-.identity { display: flex; align-items: center; gap: .8rem; font-size: .9rem; }
-.tenant { color: #bcd6d1; }
-button { border: 1px solid #6f9290; border-radius: .4rem; padding: .45rem .7rem; color: white; background: transparent; cursor: pointer; }
-.workspace { display: grid; grid-template-columns: 13rem minmax(0, 1fr); min-height: calc(100vh - 4rem); }
-nav { padding: 1.5rem; border-right: 1px solid #dce3e8; background: white; }
-nav { display: flex; flex-direction: column; gap: .25rem; }
-nav a { display: block; padding: .7rem .8rem; border-radius: .45rem; color: #29434a; font-weight: 700; text-decoration: none; }
-nav a.router-link-active { color: #0d5b4e; background: #e5f4f0; }
-nav a:focus-visible, button:focus-visible, .brand:focus-visible { outline: 3px solid #7ed0bd; outline-offset: 2px; }
-main { padding: 2rem; }
-@media (max-width: 700px) {
-  .tenant { display: none; }
-  .workspace { grid-template-columns: 1fr; }
-  nav { border-right: 0; border-bottom: 1px solid #dce3e8; padding: .75rem; flex-direction: row; overflow-x: auto; }
-  nav a { white-space: nowrap; }
+.mobile-brand, .brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  color: var(--color-ink);
+  text-decoration: none;
+  font-family: var(--font-display);
+  font-weight: 650;
+}
+.mobile-brand > span, .brand-mark {
+  display: grid;
+  width: 2rem;
+  height: 2rem;
+  place-items: center;
+  border-radius: var(--radius-input);
+  color: var(--color-accent-ink);
+  background: var(--color-accent);
+  font: 700 var(--text-xs)/1 var(--font-display);
+}
+.menu-toggle {
+  width: 2.75rem;
+  border: var(--rule-hair) solid var(--color-rule-2);
+  border-radius: var(--radius-input);
+  color: var(--color-ink);
+  background: var(--color-surface);
+  cursor: pointer;
+  font-size: var(--text-lg);
+}
+
+.shell-rail {
+  border-block-end: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-surface);
+}
+.brand { display: none; }
+.primary-nav {
+  display: none;
+  padding: var(--space-xs) var(--space-sm) var(--space-sm);
+}
+.primary-nav[data-mobile-open="true"] { display: grid; gap: var(--space-3xs); }
+.primary-nav p {
+  margin: var(--space-sm) var(--space-2xs) var(--space-2xs);
+  color: var(--color-muted);
+  font: 650 var(--text-xs)/1.4 var(--font-body);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+}
+.primary-nav a {
+  position: relative;
+  min-height: 2.75rem;
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  border: var(--rule-hair) solid transparent;
+  border-radius: var(--radius-input);
+  padding: var(--space-2xs) var(--space-xs);
+  color: var(--color-neutral);
+  text-decoration: none;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.primary-nav a::before {
+  content: attr(data-code);
+  width: 2.1rem;
+  color: var(--color-muted);
+  font: 650 0.66rem/1 var(--font-body);
+  letter-spacing: 0.02em;
+}
+.primary-nav a.router-link-active {
+  border-color: var(--color-rule);
+  color: var(--color-accent-hover);
+  background: var(--color-accent-soft);
+}
+.primary-nav a.router-link-active::before { color: var(--color-accent); }
+.primary-nav .query-link { margin-block: var(--space-2xs); }
+.primary-nav .query-link::after {
+  content: "PRIMARY";
+  margin-inline-start: auto;
+  color: var(--color-accent);
+  font: 650 0.6rem/1 var(--font-body);
+  letter-spacing: var(--tracking-label);
+}
+
+.rail-footer {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: var(--space-sm);
+  border-block-start: var(--rule-hair) solid var(--color-rule);
+}
+.rail-footer[data-mobile-open="true"] { display: flex; }
+.identity-copy { min-width: 0; display: grid; gap: var(--space-3xs); }
+.identity-copy span, .identity-copy small { overflow: hidden; text-overflow: ellipsis; }
+.identity-copy span { color: var(--color-ink-2); font-size: var(--text-sm); font-weight: 600; }
+.identity-copy small { color: var(--color-muted); font: 500 var(--text-xs)/1.3 var(--font-body); }
+.rail-footer button {
+  border: var(--rule-hair) solid var(--color-rule-2);
+  border-radius: var(--radius-input);
+  padding-inline: var(--space-xs);
+  color: var(--color-neutral);
+  background: var(--color-surface);
+  cursor: pointer;
+}
+
+main {
+  min-width: 0;
+  padding: clamp(var(--space-sm), 4vw, var(--space-xl));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .primary-nav a:hover { color: var(--color-ink); background: var(--color-paper-2); }
+  .rail-footer button:hover { border-color: var(--color-accent); color: var(--color-accent-hover); }
+}
+
+@media (min-width: 60rem) {
+  .app-shell { display: grid; grid-template-columns: 15.5rem minmax(0, 1fr); }
+  .mobile-header { display: none; }
+  .shell-rail {
+    position: sticky;
+    inset-block-start: 0;
+    min-height: 100dvh;
+    max-height: 100dvh;
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    border-inline-end: var(--rule-hair) solid var(--color-rule);
+    border-block-end: 0;
+  }
+  .brand {
+    display: flex;
+    margin: var(--space-sm);
+    padding: var(--space-2xs);
+  }
+  .brand > span:last-child { display: grid; gap: 0.1rem; }
+  .brand strong { font-size: var(--text-md); letter-spacing: var(--tracking-display); }
+  .brand small { color: var(--color-muted); font: 500 0.67rem/1.2 var(--font-body); letter-spacing: var(--tracking-label); text-transform: uppercase; }
+  .primary-nav, .primary-nav[data-mobile-open="true"] { display: grid; align-content: start; gap: var(--space-3xs); }
+  .rail-footer, .rail-footer[data-mobile-open="true"] { display: grid; }
+  .rail-footer button { width: 100%; margin-block-start: var(--space-2xs); }
+  main { max-width: 100%; }
 }
 </style>

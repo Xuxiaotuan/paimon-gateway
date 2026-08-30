@@ -1,7 +1,9 @@
 package com.company.paimon.gateway.flink;
 
+import com.company.paimon.gateway.execution.ExecutionBackend;
 import com.company.paimon.gateway.job.InMemoryQueryJobTransitionStore;
 import com.company.paimon.gateway.job.QueryJob;
+import com.company.paimon.gateway.job.QueryJobStore;
 import com.company.paimon.gateway.job.QueryJobStateMachine;
 import com.company.paimon.gateway.job.QueryJobTransitionService;
 import com.company.paimon.gateway.job.QueryStatus;
@@ -15,6 +17,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -27,6 +30,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class FlinkStatusRecoveryTest {
 
@@ -132,6 +140,23 @@ class FlinkStatusRecoveryTest {
         assertThatThrownBy(() -> new FlinkStatusRecovery(store, gateway, reconciler, 100, 999, CLOCK))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("interval");
+    }
+
+    @Test
+    void claimsOnlyFlinkBackendReconciliation() {
+        QueryJobStore store = mock(QueryJobStore.class);
+        when(store.claimReconciliation(eq(ExecutionBackend.FLINK), any(), any(), eq(5))).thenReturn(List.of());
+        FlinkStatusRecovery recovery = new FlinkStatusRecovery(
+                store,
+                mock(FlinkJobGateway.class),
+                new FlinkStatusReconciler(new QueryJobTransitionService(store, new QueryJobStateMachine(), CLOCK)),
+                5,
+                1_000,
+                CLOCK);
+
+        recovery.recover();
+
+        verify(store).claimReconciliation(eq(ExecutionBackend.FLINK), any(), any(), eq(5));
     }
 
     private static QueryJob job(QueryStatus status, String intent) {

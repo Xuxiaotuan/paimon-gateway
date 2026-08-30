@@ -1,0 +1,8 @@
+services:
+  gateway-api:
+    image: ${COMPOSE_PROJECT_NAME}-gateway-api:task10-e2e-runtime
+    build:
+      context: ${TASK10_REPO_ROOT:?set TASK10_REPO_ROOT to the checked-out repository}
+      dockerfile: infra/e2e/gateway-runtime.Dockerfile
+      args:
+        GATEWAY_E2E_JAR_SHA256: ${GATEWAY_E2E_JAR_SHA256:?set GATEWAY_E2E_JAR_SHA256 from the prebuilt JAR}

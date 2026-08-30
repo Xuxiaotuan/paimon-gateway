@@ -1,6 +1,8 @@
 package com.company.paimon.gateway.common;
 
 import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -22,6 +24,7 @@ import java.util.NoSuchElementException;
 @RestControllerAdvice
 public final class ApiExceptionHandler {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(ApiExceptionHandler.class);
     private static final ApiError UNAUTHORIZED = new ApiError("UNAUTHORIZED", "Authentication is required");
 
     @ExceptionHandler(ResponseStatusException.class)
@@ -58,6 +61,7 @@ public final class ApiExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     ResponseEntity<ApiError> internalError(Exception failure) {
+        LOGGER.error("Unhandled API exception", failure);
         return response(HttpStatus.INTERNAL_SERVER_ERROR.value());
     }
 

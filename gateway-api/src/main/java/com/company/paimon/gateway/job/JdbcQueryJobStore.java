@@ -1,6 +1,7 @@
 package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.audit.QueryAuditService;
+import com.company.paimon.gateway.execution.ExecutionBackend;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.dao.DuplicateKeyException;
@@ -15,6 +16,7 @@ import java.security.MessageDigest;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -70,7 +72,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                                catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                               max_rows_override
+                               max_rows_override, execution_backend
                         FROM query_job
                         WHERE tenant_id = ? AND requester_id = ? AND intent <> 'RUNTIME_METADATA'
                         ORDER BY updated_at DESC, query_id, attempt
@@ -86,7 +88,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                                catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                               max_rows_override
+                               max_rows_override, execution_backend
                         FROM query_job
                         WHERE query_id = ? AND attempt = ? AND tenant_id = ? AND requester_id = ?
                           AND intent <> 'RUNTIME_METADATA'
@@ -95,7 +97,9 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     }
 
     @Override
-    public List<QueryJob> claimReconciliation(Instant now, Instant leaseUntil, int limit) {
+    public List<QueryJob> claimReconciliation(
+            ExecutionBackend backend, Instant now, Instant leaseUntil, int limit) {
+        Objects.requireNonNull(backend, "backend");
         Objects.requireNonNull(now, "now");
         Objects.requireNonNull(leaseUntil, "leaseUntil");
         if (!leaseUntil.isAfter(now)) {
@@ -108,15 +112,16 @@ public final class JdbcQueryJobStore implements QueryJobStore {
             List<QueryJob> claimed = jdbc.query("""
                             SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                                    catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                                   max_rows_override
+                                   max_rows_override, execution_backend
                             FROM query_job
-                            WHERE status IN ('SUBMITTED', 'RUNNING')
+                            WHERE execution_backend = ?
+                              AND status IN ('SUBMITTED', 'RUNNING')
                               AND reconcile_after <= ?
                               AND (reconcile_lease_until IS NULL OR reconcile_lease_until <= ?)
                             ORDER BY reconcile_after, updated_at, query_id, attempt
                             LIMIT ?
                             FOR UPDATE SKIP LOCKED
-                            """, this::job, timestamp(now), timestamp(now), limit);
+                            """, this::job, backend.name(), timestamp(now), timestamp(now), limit);
             for (QueryJob job : claimed) {
                 jdbc.update("""
                                 UPDATE query_job SET reconcile_lease_until = ?
@@ -141,6 +146,155 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     }
 
     @Override
+    public boolean claimExecutionLease(QueryJob job, String owner, Duration leaseDuration) {
+        Objects.requireNonNull(job, "job");
+        requireText(owner, "owner");
+        requirePositiveDuration(leaseDuration, "leaseDuration");
+        return Boolean.TRUE.equals(transactions.execute(status -> {
+            Instant databaseNow = databaseNow();
+            return jdbc.update("""
+                            UPDATE query_job
+                            SET execution_owner = ?, execution_lease_until = ?
+                            WHERE query_id = ? AND attempt = ?
+                              AND execution_backend = ?
+                              AND status IN ('SUBMITTED', 'RUNNING')
+                              AND (execution_owner IS NULL
+                                   OR (execution_owner <> ? AND execution_lease_until <= ?))
+                            """,
+                    owner, timestamp(databaseNow.plus(leaseDuration)), job.queryId(), job.attempt(),
+                    job.executionBackend().name(), owner, timestamp(databaseNow)) == 1;
+        }));
+    }
+
+    @Override
+    public boolean renewExecutionLease(QueryJob job, String owner, Duration leaseDuration) {
+        Objects.requireNonNull(job, "job");
+        requireText(owner, "owner");
+        requirePositiveDuration(leaseDuration, "leaseDuration");
+        return Boolean.TRUE.equals(transactions.execute(status -> {
+            Instant databaseNow = databaseNow();
+            return jdbc.update("""
+                            UPDATE query_job
+                            SET execution_lease_until = ?
+                            WHERE query_id = ? AND attempt = ?
+                              AND execution_backend = ?
+                              AND status IN ('SUBMITTED', 'RUNNING')
+                              AND execution_owner = ?
+                              AND execution_lease_until > ?
+                            """,
+                    timestamp(databaseNow.plus(leaseDuration)), job.queryId(), job.attempt(),
+                    job.executionBackend().name(), owner, timestamp(databaseNow)) == 1;
+        }));
+    }
+
+    @Override
+    public boolean lockValidExecutionLease(QueryJob job, String owner) {
+        Objects.requireNonNull(job, "job");
+        requireText(owner, "owner");
+        return !jdbc.query("""
+                        SELECT query_id
+                        FROM query_job
+                        WHERE query_id = ? AND attempt = ?
+                          AND execution_backend = ?
+                          AND execution_owner = ?
+                          AND execution_lease_until > CURRENT_TIMESTAMP
+                        FOR UPDATE
+                        """,
+                (resultSet, rowNumber) -> resultSet.getObject("query_id", UUID.class),
+                job.queryId(), job.attempt(), job.executionBackend().name(), owner).isEmpty();
+    }
+
+    @Override
+    public void releaseExecutionLease(QueryJob job, String owner) {
+        Objects.requireNonNull(job, "job");
+        requireText(owner, "owner");
+        jdbc.update("""
+                        UPDATE query_job
+                        SET execution_owner = NULL, execution_lease_until = NULL
+                        WHERE query_id = ? AND attempt = ? AND execution_owner = ?
+                        """,
+                job.queryId(), job.attempt(), owner);
+    }
+
+    @Override
+    public void expireExecutionLease(QueryJob job, String owner) {
+        Objects.requireNonNull(job, "job");
+        requireText(owner, "owner");
+        jdbc.update("""
+                        UPDATE query_job
+                        SET execution_lease_until = CURRENT_TIMESTAMP
+                        WHERE query_id = ? AND attempt = ? AND execution_owner = ?
+                        """,
+                job.queryId(), job.attempt(), owner);
+    }
+
+    @Override
+    public List<QueryJob> claimExpiredExecutionLeases(
+            ExecutionBackend backend, String owner, Duration leaseDuration, int limit) {
+        Objects.requireNonNull(backend, "backend");
+        requireText(owner, "owner");
+        requirePositiveDuration(leaseDuration, "leaseDuration");
+        requireClaimLimit(limit);
+        return transactions.execute(status -> {
+            Instant databaseNow = databaseNow();
+            List<ExecutionLeaseCandidate> candidates = jdbc.query("""
+                            SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
+                                   catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
+                                   max_rows_override, execution_backend, execution_owner
+                            FROM query_job
+                            WHERE execution_backend = ?
+                              AND status IN ('SUBMITTED', 'RUNNING')
+                              AND execution_owner IS NOT NULL
+                              AND execution_owner <> ?
+                              AND execution_lease_until <= ?
+                            ORDER BY execution_lease_until, updated_at, query_id, attempt
+                            LIMIT ?
+                            FOR UPDATE SKIP LOCKED
+                            """, (resultSet, rowNumber) -> new ExecutionLeaseCandidate(
+                                    job(resultSet, rowNumber), resultSet.getString("execution_owner")),
+                    backend.name(), owner, timestamp(databaseNow), limit);
+            Instant leaseUntil = databaseNow.plus(leaseDuration);
+            for (ExecutionLeaseCandidate candidate : candidates) {
+                QueryJob job = candidate.job();
+                int updated = jdbc.update("""
+                                UPDATE query_job
+                                SET execution_owner = ?, execution_lease_until = ?
+                                WHERE query_id = ? AND attempt = ?
+                                  AND execution_owner = ?
+                                  AND execution_lease_until <= ?
+                                """,
+                        owner, timestamp(leaseUntil), job.queryId(), job.attempt(), candidate.owner(),
+                        timestamp(databaseNow));
+                if (updated != 1) {
+                    throw new IllegalStateException("Execution lease claim was lost while row was locked");
+                }
+            }
+            return candidates.stream().map(ExecutionLeaseCandidate::job).toList();
+        });
+    }
+
+    @Override
+    public boolean hasActiveExecutionJobs(ExecutionBackend backend) {
+        Objects.requireNonNull(backend, "backend");
+        Integer count = jdbc.queryForObject("""
+                        SELECT COUNT(*) FROM query_job
+                        WHERE execution_backend = ? AND status IN ('SUBMITTED', 'RUNNING')
+                        """, Integer.class, backend.name());
+        return count != null && count > 0;
+    }
+
+    @Override
+    public boolean hasOwnerlessActiveExecutionJobs(ExecutionBackend backend) {
+        Objects.requireNonNull(backend, "backend");
+        Integer count = jdbc.queryForObject("""
+                        SELECT COUNT(*) FROM query_job
+                        WHERE execution_backend = ? AND status IN ('SUBMITTED', 'RUNNING')
+                          AND execution_owner IS NULL
+                        """, Integer.class, backend.name());
+        return count != null && count > 0;
+    }
+
+    @Override
     public List<QueryJob> pendingDispatches(Instant now, int limit) {
         Objects.requireNonNull(now, "now");
         if (limit <= 0) {
@@ -149,7 +303,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT j.query_id, j.attempt, j.status, j.intent, j.requester_id, j.tenant_id,
                                j.policy_snapshot, j.catalog, j.schema_name, j.approved_sql, j.cr_name,
-                               j.created_at, j.updated_at, j.export_format, j.max_rows_override
+                               j.created_at, j.updated_at, j.export_format, j.max_rows_override, j.execution_backend
                         FROM query_dispatch_outbox d
                         JOIN query_job j ON j.query_id = d.query_id AND j.attempt = d.attempt
                         WHERE j.status IN ('SUBMITTED', 'RUNNING')
@@ -173,7 +327,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT j.query_id, j.attempt, j.status, j.intent, j.requester_id, j.tenant_id,
                                j.policy_snapshot, j.catalog, j.schema_name, j.approved_sql, j.cr_name,
-                               j.created_at, j.updated_at, j.export_format, j.max_rows_override
+                               j.created_at, j.updated_at, j.export_format, j.max_rows_override, j.execution_backend
                         FROM query_dispatch_outbox d
                         JOIN query_job j ON j.query_id = d.query_id AND j.attempt = d.attempt
                         WHERE d.dispatch_state = 'CANCEL_PENDING'
@@ -379,13 +533,14 @@ public final class JdbcQueryJobStore implements QueryJobStore {
                         INSERT INTO query_job (
                             query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                             catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                            max_rows_override, reconcile_after)
-                        VALUES (?, ?, ?, ?, ?, ?, CAST(? AS JSONB), ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            max_rows_override, execution_backend, reconcile_after)
+                        VALUES (?, ?, ?, ?, ?, ?, CAST(? AS JSONB), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                 submitted.queryId(), submitted.attempt(), submitted.status().name(), submitted.intent(),
                 submitted.requesterId(), submitted.tenantId(), submitted.policySnapshot(), submitted.catalog(),
                 submitted.schema(), submitted.sql(), submitted.crName(), timestamp(submitted.createdAt()),
                 timestamp(submitted.updatedAt()), submitted.exportFormat(), submitted.maxRowsOverride(),
+                submitted.executionBackend().name(),
                 timestamp(submitted.updatedAt()));
         jdbc.update("""
                         INSERT INTO query_job_transition_event (
@@ -441,7 +596,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT j.query_id, j.attempt, j.status, j.intent, j.requester_id, j.tenant_id,
                                j.policy_snapshot, j.catalog, j.schema_name, j.approved_sql, j.cr_name,
-                               j.created_at, j.updated_at, j.export_format, j.max_rows_override,
+                               j.created_at, j.updated_at, j.export_format, j.max_rows_override, j.execution_backend,
                                c.submission_fingerprint_sha256
                         FROM query_submission_claim c
                         JOIN query_job j ON j.query_id = c.query_id AND j.attempt = c.attempt
@@ -553,7 +708,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                                catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                               max_rows_override
+                               max_rows_override, execution_backend
                         FROM query_job
                         WHERE query_id = ? AND attempt = ?
                         FOR UPDATE
@@ -565,7 +720,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                                catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                               max_rows_override
+                               max_rows_override, execution_backend
                         FROM query_job
                         WHERE query_id = ? AND attempt = ?
                 """, this::job, queryId, attempt);
@@ -597,7 +752,8 @@ public final class JdbcQueryJobStore implements QueryJobStore {
                 resultSet.getTimestamp("created_at").toInstant(),
                 resultSet.getTimestamp("updated_at").toInstant(),
                 resultSet.getString("export_format"),
-                resultSet.getObject("max_rows_override", Integer.class));
+                resultSet.getObject("max_rows_override", Integer.class),
+                ExecutionBackend.valueOf(resultSet.getString("execution_backend")));
     }
 
     private static String submissionFingerprint(QueryJob job, String originalSqlSha256) {
@@ -641,6 +797,27 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return Timestamp.from(value);
     }
 
+    private Instant databaseNow() {
+        Timestamp value = jdbc.queryForObject("SELECT CURRENT_TIMESTAMP", Timestamp.class);
+        if (value == null) {
+            throw new IllegalStateException("Database returned no current timestamp");
+        }
+        return value.toInstant();
+    }
+
+    private static void requirePositiveDuration(Duration value, String name) {
+        Objects.requireNonNull(value, name);
+        if (value.isZero() || value.isNegative()) {
+            throw new IllegalArgumentException(name + " must be positive");
+        }
+    }
+
+    private static void requireClaimLimit(int limit) {
+        if (limit <= 0 || limit > 500) {
+            throw new IllegalArgumentException("limit must be between 1 and 500");
+        }
+    }
+
     private static void requireText(String value, String name) {
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException(name + " must not be blank");
@@ -659,6 +836,9 @@ public final class JdbcQueryJobStore implements QueryJobStore {
     }
 
     private record ClaimedJob(QueryJob job, String submissionFingerprintSha256) {
+    }
+
+    private record ExecutionLeaseCandidate(QueryJob job, String owner) {
     }
 
     private record StoredTransition(QueryStatus toStatus, Instant createdAt) {

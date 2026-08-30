@@ -206,60 +206,75 @@ onBeforeUnmount(() => {
   <section class="workbench-page">
     <header class="page-heading">
       <div>
-        <p class="eyebrow">BOUNDED QUERY</p>
+        <p class="eyebrow">QUERY WORKBENCH</p>
         <h1>SQL 工作台</h1>
       </div>
-      <p>Preview 与 Export 均由服务端策略和行数限制控制。</p>
+      <p>选择数据上下文，编写 SQL，并在同一工作区判断状态与结果。</p>
     </header>
 
-    <section class="query-card" aria-label="SQL 查询">
-      <div class="selectors">
-        <label>
-          <span>Catalog</span>
-          <select v-model="selectedCatalog" @change="loadSchemas">
-            <option value="">请选择 Catalog</option>
-            <option v-for="catalog in catalogs" :key="catalog.name" :value="catalog.name">{{ catalog.name }}</option>
-          </select>
-        </label>
-        <label>
-          <span>Schema</span>
-          <select v-model="selectedSchema" :disabled="!selectedCatalog">
-            <option value="">请选择 Schema</option>
-            <option v-for="schema in schemas" :key="schema.name" :value="schema.name">{{ schema.name }}</option>
-          </select>
-        </label>
-        <label>
-          <span>导出格式</span>
-          <select v-model="exportFormat">
-            <option value="CSV">CSV</option>
-            <option value="PARQUET">PARQUET</option>
-          </select>
-        </label>
-      </div>
-      <p v-if="metadataError" role="alert">{{ metadataError }}</p>
+    <div class="query-workspace">
+      <section class="context-card" aria-label="查询上下文">
+        <div class="context-heading">
+          <div><span aria-hidden="true">01</span><h2>查询上下文</h2></div>
+          <p>Preview 与 Export 受服务端策略、权限及行数上限约束。</p>
+        </div>
+        <div class="selectors">
+          <label>
+            <span>Catalog</span>
+            <select v-model="selectedCatalog" @change="loadSchemas">
+              <option value="">请选择 Catalog</option>
+              <option v-for="catalog in catalogs" :key="catalog.name" :value="catalog.name">{{ catalog.name }}</option>
+            </select>
+          </label>
+          <label>
+            <span>Schema</span>
+            <select v-model="selectedSchema" :disabled="!selectedCatalog">
+              <option value="">请选择 Schema</option>
+              <option v-for="schema in schemas" :key="schema.name" :value="schema.name">{{ schema.name }}</option>
+            </select>
+          </label>
+          <label>
+            <span>导出格式</span>
+            <select v-model="exportFormat">
+              <option value="CSV">CSV</option>
+              <option value="PARQUET">PARQUET</option>
+            </select>
+          </label>
+        </div>
+        <p v-if="metadataError" role="alert">{{ metadataError }}</p>
+      </section>
 
-      <label class="sql-field">
-        <span>SQL</span>
-        <textarea
-          v-model="sql"
-          rows="10"
-          spellcheck="false"
-          autocomplete="off"
-          placeholder="SELECT * FROM table_name WHERE partition_key = 'value'"
-        />
-      </label>
+      <section class="editor-card" aria-label="SQL 编辑器">
+        <div class="editor-bar">
+          <span>SQL</span>
+          <span>{{ selectedCatalog || 'catalog' }} / {{ selectedSchema || 'schema' }}</span>
+        </div>
+        <label class="sql-field">
+          <span class="sr-only">SQL</span>
+          <textarea
+            v-model="sql"
+            data-surface="dark"
+            rows="12"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder="SELECT * FROM table_name WHERE partition_key = 'value'"
+          />
+        </label>
 
-      <div class="actions">
-        <button type="button" class="primary" :disabled="submitting" @click="run('PREVIEW')">Preview</button>
-        <button type="button" :disabled="submitting" @click="run('EXPORT')">Export</button>
-        <span v-if="currentQueryId" class="query-id">Query {{ currentQueryId }}</span>
-      </div>
-    </section>
+        <div class="actions">
+          <button type="button" class="primary" :disabled="submitting" @click="run('PREVIEW')">
+            <span aria-hidden="true">▶</span> Preview
+          </button>
+          <button type="button" :disabled="submitting" @click="run('EXPORT')">Export</button>
+          <span v-if="currentQueryId" class="query-id">Query {{ currentQueryId }}</span>
+        </div>
+      </section>
+    </div>
 
     <section class="result-card" aria-label="查询状态与结果">
       <div class="result-heading">
         <h2>执行结果</h2>
-        <span v-if="currentStatus" class="status" aria-live="polite">{{ currentStatus }}</span>
+        <span v-if="currentStatus" class="status" :data-status="currentStatus" aria-live="polite">{{ currentStatus }}</span>
       </div>
       <p v-if="errorMessage" role="alert" aria-live="assertive">{{ errorMessage }}</p>
       <p v-if="notice" class="notice" aria-live="polite">{{ notice }}</p>
@@ -291,38 +306,117 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.workbench-page { display: grid; gap: 1rem; }
-.page-heading { display: flex; align-items: end; justify-content: space-between; gap: 1rem; }
-.page-heading h1 { margin: .2rem 0 0; }
-.page-heading > p { max-width: 34rem; margin: 0; color: #557078; }
-.eyebrow { margin: 0; color: #167263; font-size: .72rem; font-weight: 800; letter-spacing: .12em; }
-.query-card, .result-card { border: 1px solid #d9e4e7; border-radius: .8rem; padding: 1.25rem; background: white; box-shadow: 0 8px 24px rgb(15 54 61 / 5%); }
-.selectors { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .8rem; }
-label { display: grid; gap: .35rem; color: #36535a; font-size: .86rem; font-weight: 700; }
-select, textarea { width: 100%; border: 1px solid #b9cbcf; border-radius: .45rem; padding: .65rem .7rem; color: #172c34; background: white; }
-select:focus, textarea:focus, button:focus-visible { outline: 3px solid rgb(22 114 99 / 22%); outline-offset: 1px; }
-.sql-field { margin-top: 1rem; }
-textarea { resize: vertical; font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: .9rem; line-height: 1.55; }
-.actions { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; margin-top: 1rem; }
-button { border: 1px solid #167263; border-radius: .45rem; padding: .55rem .95rem; color: #0d5b4e; background: white; cursor: pointer; font-weight: 750; }
-button.primary { color: white; background: #167263; }
-button:disabled { cursor: not-allowed; opacity: .55; }
-.query-id { margin-left: auto; color: #6a8085; font-family: monospace; font-size: .78rem; overflow-wrap: anywhere; }
-.result-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
-.result-heading h2 { margin: 0; font-size: 1rem; }
-.status { border-radius: 999px; padding: .25rem .6rem; color: #0d5b4e; background: #e5f4f0; font-size: .78rem; font-weight: 800; }
-[role="alert"] { color: #a12626; overflow-wrap: anywhere; }
-.notice { color: #276b52; }
-.empty { color: #71868b; }
-.truncated { color: #764b08; font-size: .84rem; font-weight: 700; }
-.table-scroll { max-width: 100%; overflow: auto; }
-table { width: 100%; border-collapse: collapse; font-size: .88rem; }
-th, td { min-width: 8rem; border-bottom: 1px solid #e5ecee; padding: .65rem; text-align: left; vertical-align: top; }
-th { color: #29474e; background: #f5f9fa; }
-th small { display: block; margin-top: .2rem; color: #809196; font-weight: 400; }
-@media (max-width: 760px) {
-  .page-heading { align-items: start; flex-direction: column; }
-  .selectors { grid-template-columns: 1fr; }
-  .query-id { width: 100%; margin-left: 0; }
+.workbench-page { display: grid; gap: var(--space-md); }
+.page-heading { display: grid; gap: var(--space-xs); }
+.page-heading h1 { margin: var(--space-3xs) 0 0; font-size: clamp(var(--text-2xl), 4vw, 2.75rem); }
+.page-heading > p { max-width: 54ch; margin: 0; color: var(--color-neutral); line-height: 1.55; }
+.eyebrow { margin: 0; color: var(--color-accent); font: 650 var(--text-xs)/1.4 var(--font-body); letter-spacing: var(--tracking-label); }
+.query-workspace { min-width: 0; display: grid; gap: var(--space-sm); }
+.context-card, .result-card {
+  min-width: 0;
+  border: var(--rule-hair) solid var(--color-rule);
+  border-radius: var(--radius-card);
+  padding: var(--space-sm);
+  color: var(--color-ink);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+}
+.context-heading { display: grid; gap: var(--space-2xs); margin-block-end: var(--space-sm); }
+.context-heading > div { display: flex; align-items: center; gap: var(--space-xs); }
+.context-heading span { color: var(--color-accent); font: 650 var(--text-xs)/1 var(--font-body); }
+.context-heading h2, .result-heading h2 { margin: 0; font-size: var(--text-md); }
+.context-heading p { margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: 1.5; }
+.selectors { display: grid; gap: var(--space-xs); }
+label { display: grid; gap: var(--space-2xs); color: var(--color-neutral); font-size: var(--text-sm); font-weight: 650; }
+select { width: 100%; padding-inline: var(--space-xs); }
+.editor-card {
+  min-width: 0;
+  overflow: clip;
+  border: var(--rule-hair) solid var(--color-graphite-2);
+  border-radius: var(--radius-card);
+  color: var(--color-code);
+  background: var(--color-graphite);
+  box-shadow: var(--shadow-card);
+}
+.editor-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  min-height: 2.75rem;
+  padding-inline: var(--space-sm);
+  border-block-end: var(--rule-hair) solid var(--color-graphite-2);
+  color: var(--color-code-muted);
+  font: 500 var(--text-xs)/1 var(--font-outlier);
+}
+.editor-bar span:first-child { color: var(--color-code); font-weight: 600; letter-spacing: var(--tracking-label); }
+.sql-field { display: block; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+textarea {
+  width: 100%;
+  min-height: 18rem;
+  display: block;
+  resize: vertical;
+  border: 0;
+  border-radius: 0;
+  outline-offset: -2px;
+  padding: var(--space-md);
+  color: var(--color-code);
+  background: var(--color-graphite);
+  caret-color: var(--color-accent);
+  font: 400 0.9rem/1.7 var(--font-outlier);
+  tab-size: 2;
+}
+textarea::placeholder { color: var(--color-code-muted); }
+.actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2xs);
+  padding: var(--space-xs) var(--space-sm);
+  border-block-start: var(--rule-hair) solid var(--color-graphite-2);
+  color: var(--color-code);
+  background: var(--color-graphite-2);
+}
+button {
+  border: var(--rule-hair) solid var(--color-code-muted);
+  border-radius: var(--radius-input);
+  padding-inline: var(--space-sm);
+  color: var(--color-code);
+  background: var(--color-graphite);
+  cursor: pointer;
+  font-weight: 700;
+  transition: background-color var(--dur-short) var(--ease-out);
+}
+button.primary { border-color: var(--color-accent); color: var(--color-accent-ink); background: var(--color-accent); }
+.query-id { width: 100%; color: var(--color-code-muted); font: 500 var(--text-xs)/1.5 var(--font-body); overflow-wrap: anywhere; }
+.result-card { min-height: 12rem; }
+.result-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-sm); padding-block-end: var(--space-xs); border-block-end: var(--rule-hair) solid var(--color-rule); }
+.status { border-radius: var(--radius-pill); padding: var(--space-3xs) var(--space-2xs); color: var(--color-accent-hover); background: var(--color-accent-soft); font: 650 var(--text-xs)/1.4 var(--font-body); }
+.status[data-status="FINISHED"] { color: var(--color-success); background: var(--color-success-soft); }
+.status[data-status="FAILED"], .status[data-status="REJECTED"], .status[data-status="TIMEOUT"] { color: var(--color-error); background: var(--color-error-soft); }
+[role="alert"] { color: var(--color-error); overflow-wrap: anywhere; }
+.notice { color: var(--color-success); }
+.empty { color: var(--color-muted); }
+.truncated { color: var(--color-warning); font-size: var(--text-sm); font-weight: 700; }
+.table-scroll { max-width: 100%; overflow: auto; margin-block-start: var(--space-sm); }
+table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+th, td { min-width: 8rem; border-block-end: var(--rule-hair) solid var(--color-rule); padding: var(--space-xs); text-align: start; vertical-align: top; }
+th { position: sticky; inset-block-start: 0; color: var(--color-ink-2); background: var(--color-paper-2); font-family: var(--font-body); font-size: var(--text-xs); }
+th small { display: block; margin-block-start: var(--space-3xs); color: var(--color-muted); font-family: var(--font-body); font-weight: 400; }
+td { font-family: var(--font-outlier); }
+
+@media (hover: hover) and (pointer: fine) {
+  button.primary:hover { background: var(--color-accent-hover); }
+}
+
+@media (min-width: 48rem) {
+  .page-heading { grid-template-columns: minmax(0, 1fr) minmax(18rem, 34rem); align-items: end; }
+  .page-heading > p { justify-self: end; }
+  .context-heading { grid-template-columns: minmax(0, 1fr) minmax(18rem, 34rem); align-items: end; }
+  .context-heading p { justify-self: end; text-align: end; }
+  .selectors { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .context-card, .result-card { padding: var(--space-md); }
+  .query-id { width: auto; margin-inline-start: auto; }
 }
 </style>

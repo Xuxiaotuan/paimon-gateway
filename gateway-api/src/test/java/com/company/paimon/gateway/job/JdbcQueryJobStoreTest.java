@@ -1,6 +1,7 @@
 package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.audit.QueryAuditService;
+import com.company.paimon.gateway.execution.ExecutionBackend;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.result.JdbcQueryResultRepository;
 import com.company.paimon.gateway.result.QueryResultRepository;
@@ -83,6 +84,74 @@ class JdbcQueryJobStoreTest {
     }
 
     @Test
+    void v12PersistsExecutionBackendForClaimedJobs() {
+        TestDatabase database = migratedDatabase("execution-backend");
+        QueryJobStore store = new JdbcQueryJobStore(database.jdbc(), database.transactions());
+        Instant now = fixedClock().instant();
+        QueryJob candidate = new QueryJob(
+                UUID.randomUUID(), 0, QueryStatus.ANALYZING, "PREVIEW", "requester-a", "tenant-a", "{}",
+                "sales", "reporting", "SELECT id FROM orders", null, now, now, "CSV", null,
+                ExecutionBackend.PEKKO);
+
+        QueryJob claimed = store.claimSubmission(
+                candidate, "pekko-claim", QueryAuditService.fingerprint("SELECT id FROM orders"), (job, ignored) -> {
+                }).job();
+
+        assertThat(claimed.executionBackend()).isEqualTo(ExecutionBackend.PEKKO);
+        assertThat(store.find(claimed.queryId(), claimed.attempt()).executionBackend())
+                .isEqualTo(ExecutionBackend.PEKKO);
+        assertThat(database.jdbc().queryForObject("SELECT execution_backend FROM query_job", String.class))
+                .isEqualTo("PEKKO");
+    }
+
+    @Test
+    void v13AddsLeaseColumnsWithoutAutoClaimingOwnerlessPekkoWork() {
+        DriverManagerDataSource dataSource = new DriverManagerDataSource(
+                "jdbc:h2:mem:v13-execution-lease-" + UUID.randomUUID()
+                        + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1",
+                "sa",
+                "");
+        Flyway.configure().dataSource(dataSource).target("12").load().migrate();
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        UUID dispatchedActive = insertLegacyLeaseCandidate(jdbc, "PEKKO", "RUNNING", "DISPATCHED");
+        UUID pendingActive = insertLegacyLeaseCandidate(jdbc, "PEKKO", "SUBMITTED", "PENDING");
+        UUID flinkActive = insertLegacyLeaseCandidate(jdbc, "FLINK", "RUNNING", "DISPATCHED");
+        UUID terminalPekko = insertLegacyLeaseCandidate(jdbc, "PEKKO", "FINISHED", "DISPATCHED");
+
+        Flyway.configure().dataSource(dataSource).load().migrate();
+
+        assertThat(columnNames(jdbc, "QUERY_JOB"))
+                .contains("EXECUTION_OWNER", "EXECUTION_LEASE_UNTIL");
+        assertThat(jdbc.queryForObject(
+                "SELECT execution_owner FROM query_job WHERE query_id = ?",
+                String.class,
+                dispatchedActive)).isNull();
+        assertThat(jdbc.queryForObject(
+                "SELECT execution_lease_until FROM query_job WHERE query_id = ?",
+                java.sql.Timestamp.class,
+                dispatchedActive)).isNull();
+        assertThat(jdbc.queryForObject(
+                "SELECT execution_owner FROM query_job WHERE query_id = ?",
+                String.class,
+                pendingActive)).isNull();
+        assertThat(jdbc.queryForObject(
+                "SELECT execution_owner FROM query_job WHERE query_id = ?",
+                String.class,
+                flinkActive)).isNull();
+        assertThat(jdbc.queryForObject(
+                "SELECT execution_owner FROM query_job WHERE query_id = ?",
+                String.class,
+                terminalPekko)).isNull();
+        assertThat(jdbc.queryForList(
+                "SELECT index_name FROM information_schema.indexes WHERE table_name = 'QUERY_JOB'",
+                String.class)).contains("IX_QUERY_JOB_EXECUTION_LEASE");
+        QueryJobStore migratedStore = new JdbcQueryJobStore(
+                jdbc, new DataSourceTransactionManager(dataSource));
+        assertThat(migratedStore.hasActiveExecutionJobs(ExecutionBackend.PEKKO)).isTrue();
+        assertThat(migratedStore.hasOwnerlessActiveExecutionJobs(ExecutionBackend.PEKKO)).isTrue();
+    }
+
+    @Test
     void reconciliationClaimsAreActiveDeterministicallyOrderedBoundedAndDeferred() {
         TestDatabase database = migratedDatabase("reconcilable-jobs");
         QueryJobStore store = new JdbcQueryJobStore(database.jdbc(), database.transactions());
@@ -116,16 +185,76 @@ class JdbcQueryJobStoreTest {
         Instant now = Instant.parse("2026-08-20T03:00:10Z");
         Instant leaseUntil = now.plusSeconds(30);
 
-        List<QueryJob> first = store.claimReconciliation(now, leaseUntil, 2);
+        List<QueryJob> first = store.claimReconciliation(ExecutionBackend.FLINK, now, leaseUntil, 2);
         assertThat(first).extracting(QueryJob::queryId)
                 .containsExactly(oldest.queryId(), middle.queryId());
         first.forEach(job -> store.deferReconciliation(job, now.plusSeconds(60)));
-        assertThat(store.claimReconciliation(now, leaseUntil, 500)).extracting(QueryJob::queryId)
+        assertThat(store.claimReconciliation(ExecutionBackend.FLINK, now, leaseUntil, 500)).extracting(QueryJob::queryId)
                 .containsExactly(newest.queryId());
-        assertThatThrownBy(() -> store.claimReconciliation(now, leaseUntil, 0))
+        assertThatThrownBy(() -> store.claimReconciliation(ExecutionBackend.FLINK, now, leaseUntil, 0))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> store.claimReconciliation(now, leaseUntil, 501))
+        assertThatThrownBy(() -> store.claimReconciliation(ExecutionBackend.FLINK, now, leaseUntil, 501))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void executionLeaseUsesDatabaseTimeAndCompareAndSetOwnership() {
+        TestDatabase database = migratedDatabase("execution-owner-lease");
+        QueryJobStore store = new JdbcQueryJobStore(database.jdbc(), database.transactions());
+        QuerySubmissionService submissions = service(
+                store, database, new RecordingGateway(), fixedClock(),
+                new QueryAuditService(database.jdbc(), fixedClock()));
+        QueryJob job = submissions.submit(submission("execution-owner", "SELECT 1", "SELECT 1"));
+        database.jdbc().update(
+                "UPDATE query_job SET execution_backend = 'PEKKO' WHERE query_id = ?",
+                job.queryId());
+        job = store.find(job.queryId(), job.attempt());
+
+        assertThat(store.claimExecutionLease(job, "gateway-a", Duration.ofSeconds(60))).isTrue();
+        assertThat(store.claimExecutionLease(job, "gateway-a", Duration.ofSeconds(60))).isFalse();
+        assertThat(store.claimExecutionLease(job, "gateway-b", Duration.ofSeconds(30))).isFalse();
+        assertThat(store.renewExecutionLease(job, "gateway-b", Duration.ofSeconds(30))).isFalse();
+
+        Instant databaseNow = database.jdbc().queryForObject(
+                "SELECT CURRENT_TIMESTAMP", java.sql.Timestamp.class).toInstant();
+        database.jdbc().update(
+                "UPDATE query_job SET execution_lease_until = ? WHERE query_id = ?",
+                java.sql.Timestamp.from(databaseNow.minusSeconds(1)), job.queryId());
+
+        assertThat(store.claimExecutionLease(job, "gateway-a", Duration.ofSeconds(60))).isFalse();
+        assertThat(store.claimExecutionLease(job, "gateway-b", Duration.ofSeconds(30))).isTrue();
+        assertThat(store.renewExecutionLease(job, "gateway-a", Duration.ofSeconds(60))).isFalse();
+        assertThat(store.renewExecutionLease(job, "gateway-b", Duration.ofSeconds(30))).isTrue();
+        store.releaseExecutionLease(job, "gateway-a");
+        assertThat(database.jdbc().queryForObject(
+                "SELECT execution_owner FROM query_job WHERE query_id = ?",
+                String.class,
+                job.queryId())).isEqualTo("gateway-b");
+        database.jdbc().update(
+                "UPDATE query_job SET execution_lease_until = CURRENT_TIMESTAMP + INTERVAL '40' SECOND "
+                        + "WHERE query_id = ?",
+                job.queryId());
+        assertThat(store.claimExpiredExecutionLeases(
+                ExecutionBackend.PEKKO, "mixed-config-gateway", Duration.ofSeconds(30), 100)).isEmpty();
+
+        database.jdbc().update(
+                "UPDATE query_job SET updated_at = TIMESTAMP WITH TIME ZONE '2099-01-01 00:00:00+00' "
+                        + "WHERE query_id = ?",
+                job.queryId());
+        store.expireExecutionLease(job, "gateway-b");
+        assertThat(store.claimExpiredExecutionLeases(
+                ExecutionBackend.PEKKO, "gateway-b", Duration.ofSeconds(30), 100)).isEmpty();
+        assertThat(store.claimExpiredExecutionLeases(
+                ExecutionBackend.PEKKO, "recovery-b", Duration.ofSeconds(30), 100))
+                .extracting(QueryJob::queryId)
+                .containsExactly(job.queryId());
+        store.releaseExecutionLease(job, "recovery-b");
+        assertThat(database.jdbc().queryForObject(
+                "SELECT execution_owner FROM query_job WHERE query_id = ?",
+                String.class,
+                job.queryId())).isNull();
+        assertThat(store.claimExpiredExecutionLeases(
+                ExecutionBackend.PEKKO, "recovery-b", Duration.ofSeconds(30), 100)).isEmpty();
     }
 
     @Test
@@ -894,6 +1023,30 @@ class JdbcQueryJobStoreTest {
                 String.class);
     }
 
+    private static UUID insertLegacyLeaseCandidate(
+            JdbcTemplate jdbc, String backend, String status, String dispatchState) {
+        UUID queryId = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO query_job (
+                    query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
+                    catalog, schema_name, approved_sql, cr_name, created_at, updated_at,
+                    export_format, max_rows_override, reconcile_after, reconcile_lease_until,
+                    execution_backend)
+                VALUES (?, 0, ?, 'PREVIEW', 'requester-a', 'tenant-a', CAST(? AS JSONB),
+                    'sales', 'reporting', 'SELECT 1', NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+                    'CSV', NULL, CURRENT_TIMESTAMP, NULL, ?)
+                """, queryId, status, "{}", backend);
+        jdbc.update("""
+                INSERT INTO query_dispatch_outbox (
+                    query_id, attempt, dispatch_state, lease_until, created_at, updated_at,
+                    dispatched_at, dispatch_attempt_count, next_attempt_at)
+                VALUES (?, 0, ?, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+                    CASE WHEN ? = 'DISPATCHED' THEN CURRENT_TIMESTAMP ELSE NULL END,
+                    0, CURRENT_TIMESTAMP)
+                """, queryId, dispatchState, dispatchState);
+        return queryId;
+    }
+
     private static List<String> columnNames(JdbcTemplate jdbc, String table) {
         return jdbc.queryForList(
                 "SELECT column_name FROM information_schema.columns WHERE table_schema = 'PUBLIC' AND table_name = ?",
@@ -1064,7 +1217,7 @@ class JdbcQueryJobStoreTest {
         if (!start.await(5, TimeUnit.SECONDS)) {
             throw new IllegalStateException("Timed out waiting for reconciliation claim");
         }
-        return store.claimReconciliation(now, now.plusSeconds(30), 2);
+        return store.claimReconciliation(ExecutionBackend.FLINK, now, now.plusSeconds(30), 2);
     }
 
     private record TestDatabase(JdbcTemplate jdbc, DataSourceTransactionManager transactions) {

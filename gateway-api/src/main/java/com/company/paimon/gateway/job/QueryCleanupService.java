@@ -1,5 +1,7 @@
 package com.company.paimon.gateway.job;
 
+import com.company.paimon.gateway.execution.ExecutionBackend;
+import com.company.paimon.gateway.execution.QueryExecutionRouter;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.result.ResultAccessService;
 import com.company.paimon.gateway.result.ResultPathFactory;
@@ -9,19 +11,26 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.Map;
 import java.util.Objects;
 
-/** Revokes result access, cancels the Flink resource, and deletes only the issued task prefix. */
+/** Revokes result access, cancels the persisted execution backend, and deletes only the issued task prefix. */
 public final class QueryCleanupService {
 
     private final ResultPathFactory resultPaths;
     private final ResultAccessService access;
-    private final FlinkJobGateway flink;
+    private final QueryExecutionRouter executionRouter;
 
     public QueryCleanupService(ResultPathFactory resultPaths, ResultAccessService access, FlinkJobGateway flink) {
+        this(resultPaths, access, new QueryExecutionRouter(
+                ExecutionBackend.FLINK, Map.of(ExecutionBackend.FLINK, Objects.requireNonNull(flink, "flink"))));
+    }
+
+    public QueryCleanupService(
+            ResultPathFactory resultPaths, ResultAccessService access, QueryExecutionRouter executionRouter) {
         this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
         this.access = Objects.requireNonNull(access, "access");
-        this.flink = Objects.requireNonNull(flink, "flink");
+        this.executionRouter = Objects.requireNonNull(executionRouter, "executionRouter");
     }
 
     public void cancel(QueryJob job) {
@@ -34,7 +43,7 @@ public final class QueryCleanupService {
 
         RuntimeException failure = null;
         try {
-            flink.cancel(job);
+            executionRouter.cancel(job);
         } catch (RuntimeException crFailure) {
             failure = crFailure;
         }

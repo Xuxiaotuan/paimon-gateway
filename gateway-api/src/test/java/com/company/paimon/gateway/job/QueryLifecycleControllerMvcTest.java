@@ -2,6 +2,7 @@ package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.audit.QueryAuditService;
 import com.company.paimon.gateway.auth.SecurityConfig;
+import com.company.paimon.gateway.execution.QueryExecutionEventService;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.policy.TablePolicyService;
 import com.company.paimon.gateway.result.JdbcQueryResultRepository;
@@ -287,6 +288,11 @@ class QueryLifecycleControllerMvcTest {
                 Clock clock, ResultAccessService access, QueryAuditService audit) {
             return new QuerySubmissionService(store, flink, paths, new JobTokenService("mvc-job-secret"), clock,
                     RuntimeDescriptorSettings.defaults(), access, audit);
+        }
+
+        @Bean
+        QueryExecutionEventService queryExecutionEventService(QuerySubmissionService submissions) {
+            return submissions.executionEvents();
         }
 
         @Bean

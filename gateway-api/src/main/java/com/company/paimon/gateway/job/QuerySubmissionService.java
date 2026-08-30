@@ -1,6 +1,9 @@
 package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.audit.QueryAuditService;
+import com.company.paimon.gateway.execution.ExecutionBackend;
+import com.company.paimon.gateway.execution.QueryExecutionEventService;
+import com.company.paimon.gateway.execution.QueryExecutionRouter;
 import com.company.paimon.gateway.result.ResultPathFactory;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.result.ResultAccessService;
@@ -14,6 +17,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -27,16 +31,14 @@ public final class QuerySubmissionService {
 
     private final QueryJobStore store;
     private final QueryJobStateMachine stateMachine;
-    private final QueryJobTransitionService transitions;
-    private final FlinkJobGateway flinkJobGateway;
+    private final QueryExecutionRouter executionRouter;
     private final ResultPathFactory resultPaths;
     private final JobTokenService jobTokens;
     private final Clock clock;
     private final RuntimeDescriptorSettings runtimeDescriptorSettings;
     private final ResultAccessService resultAccess;
     private final SubmissionAudit submissionAudit;
-    private final CallbackAudit callbackAudit;
-    private final TransactionOperations callbackTransactions;
+    private final QueryExecutionEventService executionEvents;
 
     public QuerySubmissionService(
             QueryJobStore store,
@@ -49,6 +51,25 @@ public final class QuerySubmissionService {
 
     public QuerySubmissionService(
             QueryJobStore store,
+            QueryExecutionRouter executionRouter,
+            ResultPathFactory resultPaths,
+            JobTokenService jobTokens,
+            Clock clock) {
+        this.store = Objects.requireNonNull(store, "store");
+        this.stateMachine = new QueryJobStateMachine();
+        this.executionRouter = Objects.requireNonNull(executionRouter, "executionRouter");
+        this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
+        this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.runtimeDescriptorSettings = RuntimeDescriptorSettings.defaults();
+        this.resultAccess = null;
+        this.submissionAudit = (job, fingerprint) -> {
+        };
+        this.executionEvents = eventsWithoutAudit();
+    }
+
+    public QuerySubmissionService(
+            QueryJobStore store,
             FlinkJobGateway flinkJobGateway,
             ResultPathFactory resultPaths,
             JobTokenService jobTokens,
@@ -56,8 +77,7 @@ public final class QuerySubmissionService {
             RuntimeDescriptorSettings runtimeDescriptorSettings) {
         this.store = Objects.requireNonNull(store, "store");
         this.stateMachine = new QueryJobStateMachine();
-        this.transitions = new QueryJobTransitionService(store, stateMachine, clock);
-        this.flinkJobGateway = Objects.requireNonNull(flinkJobGateway, "flinkJobGateway");
+        this.executionRouter = legacyRouter(flinkJobGateway);
         this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
         this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -65,9 +85,7 @@ public final class QuerySubmissionService {
         this.resultAccess = null;
         this.submissionAudit = (job, fingerprint) -> {
         };
-        this.callbackAudit = (job, callback, applied) -> {
-        };
-        this.callbackTransactions = TransactionOperations.withoutTransaction();
+        this.executionEvents = eventsWithoutAudit();
     }
 
     public QuerySubmissionService(
@@ -80,8 +98,7 @@ public final class QuerySubmissionService {
             ResultAccessService resultAccess) {
         this.store = Objects.requireNonNull(store, "store");
         this.stateMachine = new QueryJobStateMachine();
-        this.transitions = new QueryJobTransitionService(store, stateMachine, clock);
-        this.flinkJobGateway = Objects.requireNonNull(flinkJobGateway, "flinkJobGateway");
+        this.executionRouter = legacyRouter(flinkJobGateway);
         this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
         this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -89,9 +106,7 @@ public final class QuerySubmissionService {
         this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
         this.submissionAudit = (job, fingerprint) -> {
         };
-        this.callbackAudit = (job, callback, applied) -> {
-        };
-        this.callbackTransactions = TransactionOperations.withoutTransaction();
+        this.executionEvents = eventsWithoutAudit();
     }
 
     public QuerySubmissionService(
@@ -105,8 +120,7 @@ public final class QuerySubmissionService {
             QueryAuditService audit) {
         this.store = Objects.requireNonNull(store, "store");
         this.stateMachine = new QueryJobStateMachine();
-        this.transitions = new QueryJobTransitionService(store, stateMachine, clock);
-        this.flinkJobGateway = Objects.requireNonNull(flinkJobGateway, "flinkJobGateway");
+        this.executionRouter = legacyRouter(flinkJobGateway);
         this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
         this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -114,8 +128,13 @@ public final class QuerySubmissionService {
         this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
         QueryAuditService requiredAudit = Objects.requireNonNull(audit, "audit");
         this.submissionAudit = requiredAudit::recordSubmitted;
-        this.callbackAudit = requiredAudit::recordCallback;
-        this.callbackTransactions = TransactionOperations.withoutTransaction();
+        this.executionEvents = new QueryExecutionEventService(
+                store,
+                new QueryJobTransitionService(store, stateMachine, clock),
+                this.jobTokens,
+                this.resultAccess,
+                requiredAudit,
+                TransactionOperations.withoutTransaction());
     }
 
     public QuerySubmissionService(
@@ -130,8 +149,7 @@ public final class QuerySubmissionService {
             PlatformTransactionManager transactionManager) {
         this.store = Objects.requireNonNull(store, "store");
         this.stateMachine = new QueryJobStateMachine();
-        this.transitions = new QueryJobTransitionService(store, stateMachine, clock);
-        this.flinkJobGateway = Objects.requireNonNull(flinkJobGateway, "flinkJobGateway");
+        this.executionRouter = legacyRouter(flinkJobGateway);
         this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
         this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -139,9 +157,64 @@ public final class QuerySubmissionService {
         this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
         QueryAuditService requiredAudit = Objects.requireNonNull(audit, "audit");
         this.submissionAudit = requiredAudit::recordSubmitted;
-        this.callbackAudit = requiredAudit::recordCallback;
-        this.callbackTransactions = new TransactionTemplate(
-                Objects.requireNonNull(transactionManager, "transactionManager"));
+        this.executionEvents = new QueryExecutionEventService(
+                store,
+                new QueryJobTransitionService(store, stateMachine, clock),
+                this.jobTokens,
+                this.resultAccess,
+                requiredAudit,
+                new TransactionTemplate(Objects.requireNonNull(transactionManager, "transactionManager")));
+    }
+
+    public QuerySubmissionService(
+            QueryJobStore store,
+            QueryExecutionRouter executionRouter,
+            ResultPathFactory resultPaths,
+            JobTokenService jobTokens,
+            Clock clock,
+            RuntimeDescriptorSettings runtimeDescriptorSettings,
+            ResultAccessService resultAccess,
+            QueryAuditService audit,
+            QueryExecutionEventService executionEvents) {
+        this.store = Objects.requireNonNull(store, "store");
+        this.stateMachine = new QueryJobStateMachine();
+        this.executionRouter = Objects.requireNonNull(executionRouter, "executionRouter");
+        this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
+        this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
+        this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
+        this.submissionAudit = Objects.requireNonNull(audit, "audit")::recordSubmitted;
+        this.executionEvents = Objects.requireNonNull(executionEvents, "executionEvents");
+    }
+
+    public QuerySubmissionService(
+            QueryJobStore store,
+            QueryExecutionRouter executionRouter,
+            ResultPathFactory resultPaths,
+            JobTokenService jobTokens,
+            Clock clock,
+            RuntimeDescriptorSettings runtimeDescriptorSettings,
+            ResultAccessService resultAccess,
+            QueryAuditService audit,
+            PlatformTransactionManager transactionManager) {
+        this.store = Objects.requireNonNull(store, "store");
+        this.stateMachine = new QueryJobStateMachine();
+        this.executionRouter = Objects.requireNonNull(executionRouter, "executionRouter");
+        this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
+        this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
+        this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
+        QueryAuditService requiredAudit = Objects.requireNonNull(audit, "audit");
+        this.submissionAudit = requiredAudit::recordSubmitted;
+        this.executionEvents = new QueryExecutionEventService(
+                store,
+                new QueryJobTransitionService(store, stateMachine, clock),
+                this.jobTokens,
+                this.resultAccess,
+                requiredAudit,
+                new TransactionTemplate(Objects.requireNonNull(transactionManager, "transactionManager")));
     }
 
     public QueryJob submit(QuerySubmission submission) {
@@ -151,7 +224,8 @@ public final class QuerySubmissionService {
                 submission.queryId() == null ? UUID.randomUUID() : submission.queryId(),
                 0, ANALYZING, submission.intent(), submission.requesterId(), submission.tenantId(),
                 submission.policySnapshot(), submission.catalog(), submission.schema(), submission.sql(), null, now, now,
-                submission.exportFormat(), submission.maxRowsOverride());
+                submission.exportFormat(), submission.maxRowsOverride(),
+                executionRouter.backendForIntent(submission.intent()));
         QueryAuditService.SqlFingerprint fingerprint = QueryAuditService.fingerprint(submission.originalSql());
         QueryJobStore.SubmissionClaim claim = store.claimSubmission(
                 analyzing,
@@ -199,38 +273,13 @@ public final class QuerySubmissionService {
     }
 
     public QueryJobTransitionResult applyCallback(QueryCallback callback) {
-        Objects.requireNonNull(callback, "callback");
-        return Objects.requireNonNull(
-                callbackTransactions.execute(status -> applyCallbackWithinTransaction(callback)),
-                "callback transaction result");
+        return executionEvents.apply(callback);
     }
 
-    private QueryJobTransitionResult applyCallbackWithinTransaction(QueryCallback callback) {
-        QueryJob job = store.find(callback.queryId(), callback.attempt());
-        if (!jobTokens.verifies(job, callback.jobToken())) {
-            throw new SecurityException("Invalid job token");
-        }
-        QueryJobTransitionResult result = isRuntimeTerminal(callback.status())
-                ? transitions.transitionTerminal(
-                        callback.queryId(), callback.attempt(), callback.eventId(), callback.status())
-                : transitions.transition(new QueryJobTransition(
-                        callback.queryId(), callback.attempt(), callback.eventId(), job.status(), callback.status()));
-        callbackAudit.record(result.job(), callback, result.applied());
-        if (callback.status() == QueryStatus.FINISHED && result.job().status() == QueryStatus.FINISHED) {
-            if (resultAccess == null) {
-                throw new IllegalStateException("Result access service is not configured");
-            }
-            resultAccess.recordCompleted(result.job(), callback.resultPath(), callback.resultFormat());
-        }
-        return result;
+    QueryExecutionEventService executionEvents() {
+        return executionEvents;
     }
 
-    private static boolean isRuntimeTerminal(QueryStatus status) {
-        return status == QueryStatus.FINISHED
-                || status == QueryStatus.FAILED
-                || status == QueryStatus.CANCELLED
-                || status == QueryStatus.TIMEOUT;
-    }
 
     public String jobToken(QueryJob job) {
         return jobTokens.issue(Objects.requireNonNull(job, "job"));
@@ -299,7 +348,7 @@ public final class QuerySubmissionService {
         }
         QueryJobStore.DispatchMarkResult marked;
         try {
-            flinkJobGateway.submit(
+            executionRouter.submit(
                     job,
                     resultPaths.resultPath(job.tenantId(), job.queryId(), job.attempt()),
                     jobTokens.issue(job));
@@ -320,9 +369,9 @@ public final class QuerySubmissionService {
     private void compensateCancellation(QueryJob job) {
         try {
             if (resultAccess == null) {
-                flinkJobGateway.cancel(job);
+                executionRouter.cancel(job);
             } else {
-                new QueryCleanupService(resultPaths, resultAccess, flinkJobGateway).cancel(job);
+                new QueryCleanupService(resultPaths, resultAccess, executionRouter).cancel(job);
             }
             store.completeCancellation(job, clock.instant());
         } catch (RuntimeException failure) {
@@ -337,8 +386,17 @@ public final class QuerySubmissionService {
         void record(QueryJob job, QueryAuditService.SqlFingerprint fingerprint);
     }
 
-    @FunctionalInterface
-    private interface CallbackAudit {
-        void record(QueryJob job, QueryCallback callback, boolean applied);
+    private QueryExecutionEventService eventsWithoutAudit() {
+        return QueryExecutionEventService.withoutAudit(
+                store,
+                new QueryJobTransitionService(store, stateMachine, clock),
+                jobTokens,
+                resultAccess,
+                TransactionOperations.withoutTransaction());
+    }
+
+    private static QueryExecutionRouter legacyRouter(FlinkJobGateway flinkJobGateway) {
+        FlinkJobGateway requiredFlink = Objects.requireNonNull(flinkJobGateway, "flinkJobGateway");
+        return new QueryExecutionRouter(ExecutionBackend.FLINK, Map.of(ExecutionBackend.FLINK, requiredFlink));
     }
 }

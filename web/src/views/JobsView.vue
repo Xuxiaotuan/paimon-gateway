@@ -91,7 +91,7 @@ onBeforeUnmount(() => {
         <tbody>
           <tr v-for="job in jobs" :key="`${job.queryId}-${job.attempt}`">
             <td class="mono">{{ job.queryId }}</td>
-            <td><span class="status">{{ job.status }}</span></td>
+            <td><span class="status" :data-status="job.status">{{ job.status }}</span></td>
             <td>{{ job.intent }}</td>
             <td>{{ job.catalog }} / {{ job.schema }}</td>
             <td><time :datetime="job.updatedAt">{{ job.updatedAt }}</time></td>
@@ -105,21 +105,27 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.page { display: grid; gap: 1rem; }
-.page-heading { display: flex; align-items: end; justify-content: space-between; gap: 1rem; }
-.page-heading h1 { margin: .2rem 0 0; }
-.eyebrow { margin: 0; color: #167263; font-size: .72rem; font-weight: 800; letter-spacing: .12em; }
-.controls { display: flex; align-items: center; flex-wrap: wrap; gap: .8rem; }
-.controls label { display: flex; align-items: center; gap: .35rem; color: #47636a; }
-button { border: 1px solid #167263; border-radius: .45rem; padding: .5rem .8rem; color: #0d5b4e; background: white; cursor: pointer; font-weight: 700; }
-.scope, .freshness, .empty { color: #667d83; }
-.table-scroll { overflow: auto; border: 1px solid #d9e4e7; border-radius: .8rem; background: white; }
-table { width: 100%; border-collapse: collapse; font-size: .86rem; }
-th, td { border-bottom: 1px solid #e5ecee; padding: .75rem; text-align: left; vertical-align: top; }
-th { color: #29474e; background: #f5f9fa; white-space: nowrap; }
-.mono { max-width: 20rem; font-family: monospace; overflow-wrap: anywhere; }
-.status { border-radius: 999px; padding: .2rem .5rem; color: #0d5b4e; background: #e5f4f0; font-weight: 800; }
-a { color: #0d6657; font-weight: 700; }
-[role="alert"] { color: #a12626; }
-@media (max-width: 760px) { .page-heading { align-items: start; flex-direction: column; } }
+.page { display: grid; gap: var(--space-md); }
+.page-heading { display: grid; gap: var(--space-sm); }
+.page-heading h1 { margin: var(--space-3xs) 0 0; font-size: clamp(var(--text-2xl), 4vw, 2.75rem); }
+.eyebrow { margin: 0; color: var(--color-accent); font: 650 var(--text-xs)/1.4 var(--font-body); letter-spacing: var(--tracking-label); }
+.controls { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-xs); }
+.controls label { min-height: 2.75rem; display: flex; align-items: center; gap: var(--space-2xs); color: var(--color-neutral); font-size: var(--text-sm); }
+.controls input { accent-color: var(--color-accent); }
+button { border: var(--rule-hair) solid var(--color-rule-2); border-radius: var(--radius-input); padding-inline: var(--space-sm); color: var(--color-ink-2); background: var(--color-surface); cursor: pointer; font-weight: 650; }
+.scope, .freshness, .empty { max-width: 78ch; margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: 1.6; }
+.table-scroll { overflow: auto; border: var(--rule-hair) solid var(--color-rule); border-radius: var(--radius-card); background: var(--color-surface); box-shadow: var(--shadow-card); }
+table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+th, td { border-block-end: var(--rule-hair) solid var(--color-rule); padding: var(--space-xs); text-align: start; vertical-align: middle; }
+th { color: var(--color-muted); background: var(--color-paper-2); font: 650 var(--text-xs)/1.4 var(--font-body); letter-spacing: 0.02em; white-space: nowrap; }
+tbody tr:last-child td { border-block-end: 0; }
+.mono { max-width: 20rem; font-family: var(--font-outlier); font-size: var(--text-xs); overflow-wrap: anywhere; }
+.status { border-radius: var(--radius-pill); padding: var(--space-3xs) var(--space-2xs); color: var(--color-accent-hover); background: var(--color-accent-soft); font: 650 var(--text-xs)/1.4 var(--font-body); }
+.status[data-status="FINISHED"] { color: var(--color-success); background: var(--color-success-soft); }
+.status[data-status="FAILED"], .status[data-status="REJECTED"], .status[data-status="TIMEOUT"] { color: var(--color-error); background: var(--color-error-soft); }
+.status[data-status="CANCELLED"], .status[data-status="CLEANED"] { color: var(--color-neutral); background: var(--color-paper-3); }
+a { color: var(--color-accent-hover); font-weight: 650; }
+[role="alert"] { margin: 0; padding: var(--space-xs); border-inline-start: var(--rule-fine) solid var(--color-error); color: var(--color-error); background: var(--color-error-soft); }
+@media (hover: hover) and (pointer: fine) { tbody tr:hover { background: var(--color-paper-2); } }
+@media (min-width: 52rem) { .page-heading { grid-template-columns: minmax(0, 1fr) auto; align-items: end; } .controls { justify-content: flex-end; } }
 </style>

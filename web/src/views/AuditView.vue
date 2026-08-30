@@ -76,8 +76,23 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.page { display: grid; gap: 1rem; }.page-heading { display: flex; align-items: end; justify-content: space-between; gap: 1rem; }.page-heading h1 { margin: .2rem 0 0; }.page-heading > p { max-width: 34rem; margin: 0; color: #557078; }
-.eyebrow { margin: 0; color: #167263; font-size: .72rem; font-weight: 800; letter-spacing: .12em; }.filters { display: grid; grid-template-columns: 1fr 2fr .7fr auto; gap: .7rem; align-items: end; border: 1px solid #d9e4e7; border-radius: .8rem; padding: 1rem; background: white; }label { display: grid; gap: .35rem; color: #36535a; font-size: .84rem; font-weight: 700; }input,select { min-width: 0; border: 1px solid #b9cbcf; border-radius: .4rem; padding: .55rem; background: white; }button { border: 1px solid #167263; border-radius: .4rem; padding: .55rem .8rem; color: white; background: #167263; cursor: pointer; font-weight: 700; }
-.table-scroll { overflow: auto; border: 1px solid #d9e4e7; border-radius: .8rem; background: white; }table { width: 100%; border-collapse: collapse; font-size: .84rem; }th,td { border-bottom: 1px solid #e5ecee; padding: .7rem; text-align: left; vertical-align: top; }th { color: #29474e; background: #f5f9fa; }.mono { max-width: 18rem; font-family: monospace; overflow-wrap: anywhere; }.mono small { display: block; color: #72878c; }.summary { max-width: 26rem; overflow-wrap: anywhere; }.empty { color: #667d83; }[role="alert"] { color: #a12626; }
-@media (max-width: 760px) { .page-heading { align-items: start; flex-direction: column; }.filters { grid-template-columns: 1fr; } }
+.page { display: grid; gap: var(--space-md); }
+.page-heading { display: grid; gap: var(--space-xs); }
+.page-heading h1 { margin: var(--space-3xs) 0 0; font-size: clamp(var(--text-2xl), 4vw, 2.75rem); }
+.page-heading > p { max-width: 54ch; margin: 0; color: var(--color-neutral); line-height: 1.55; }
+.eyebrow { margin: 0; color: var(--color-accent); font: 650 var(--text-xs)/1.4 var(--font-body); letter-spacing: var(--tracking-label); }
+.filters { display: grid; gap: var(--space-xs); align-items: end; border: var(--rule-hair) solid var(--color-rule); border-radius: var(--radius-card); padding: var(--space-sm); background: var(--color-surface); box-shadow: var(--shadow-card); }
+label { display: grid; gap: var(--space-2xs); color: var(--color-neutral); font-size: var(--text-sm); font-weight: 650; }
+input, select { min-width: 0; padding-inline: var(--space-xs); }
+button { border: var(--rule-hair) solid var(--color-accent); border-radius: var(--radius-input); padding-inline: var(--space-sm); color: var(--color-accent-ink); background: var(--color-accent); cursor: pointer; font-weight: 700; }
+.table-scroll { overflow: auto; border: var(--rule-hair) solid var(--color-rule); border-radius: var(--radius-card); background: var(--color-surface); box-shadow: var(--shadow-card); }
+table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+th, td { border-block-end: var(--rule-hair) solid var(--color-rule); padding: var(--space-xs); text-align: start; vertical-align: top; }
+th { color: var(--color-muted); background: var(--color-paper-2); font: 650 var(--text-xs)/1.4 var(--font-body); white-space: nowrap; }
+tbody tr:last-child td { border-block-end: 0; }
+.mono { max-width: 18rem; font-family: var(--font-outlier); font-size: var(--text-xs); overflow-wrap: anywhere; }
+.mono small { display: block; color: var(--color-muted); }.summary { max-width: 26rem; overflow-wrap: anywhere; }.empty { color: var(--color-muted); }
+[role="alert"] { margin: 0; padding: var(--space-xs); border-inline-start: var(--rule-fine) solid var(--color-error); color: var(--color-error); background: var(--color-error-soft); }
+@media (hover: hover) and (pointer: fine) { tbody tr:hover { background: var(--color-paper-2); } button:hover { background: var(--color-accent-hover); } }
+@media (min-width: 48rem) { .page-heading { grid-template-columns: minmax(0, 1fr) minmax(18rem, 34rem); align-items: end; } .page-heading > p { justify-self: end; } .filters { grid-template-columns: 1fr 2fr 0.7fr auto; padding: var(--space-md); } }
 </style>

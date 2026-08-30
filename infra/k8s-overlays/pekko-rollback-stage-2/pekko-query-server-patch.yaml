@@ -1,0 +1,14 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pekko-query-server
+  namespace: paimon-gateway
+spec:
+  replicas: 0
+  template:
+    spec:
+      containers:
+        - name: pekko-query-server
+          env:
+            - name: PEKKO_QUERY_SERVICE_TOKEN
+              $patch: delete

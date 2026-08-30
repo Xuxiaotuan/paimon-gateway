@@ -48,7 +48,6 @@ import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -61,6 +60,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
                 "spring.datasource.password=",
                 "spring.flyway.enabled=true",
                 "gateway.auth.enabled=true",
+                "gateway.execution.preview-backend=flink",
                 "gravitino.metalake=acceptance",
                 "flink.recovery-enabled=false",
                 "result-access.download-base-uri=http://localhost/api/query-results/download"
@@ -158,10 +158,12 @@ class FullProjectAcceptanceIT {
 
         UUID preview = submitViaHttp(
                 bearer, "PREVIEW", "acceptance-preview", "SELECT id FROM orders WHERE id = 42");
+        assertPersistedBackend(preview, "FLINK");
         assertPreviewLifecycleAndSignedDownload(bearer, preview);
 
         UUID cancelledExport = submitViaHttp(
                 bearer, "EXPORT", "acceptance-export-cancel", "SELECT id FROM orders");
+        assertPersistedBackend(cancelledExport, "FLINK");
         assertNonterminalCancellationCleansOnlyItsPrefix(bearer, cancelledExport);
 
         UUID retriedCleanup = submitViaHttp(
@@ -206,6 +208,7 @@ class FullProjectAcceptanceIT {
                 .andExpect(jsonPath("$.status").value("PENDING"))
                 .andReturn();
         UUID queryId = UUID.fromString(json(pendingResult).path("queryId").asText());
+        assertPersistedBackend(queryId, "FLINK");
         RuntimeDescriptor descriptor = descriptor(queryId, flink.submission(queryId).jobToken());
         Path output = writeResult(descriptor.resultPath(), "data.json", """
                 {"columns":["snapshot_id"],"types":["BIGINT"],"rows":[[7]],"truncated":false}
@@ -308,6 +311,13 @@ class FullProjectAcceptanceIT {
         return UUID.fromString(json(result).path("queryId").asText());
     }
 
+    private void assertPersistedBackend(UUID queryId, String expected) {
+        assertThat(jdbc.queryForObject(
+                "SELECT execution_backend FROM query_job WHERE query_id = ? AND attempt = 0",
+                String.class,
+                queryId)).isEqualTo(expected);
+    }
+
     private Path createPendingOutput(UUID queryId) throws Exception {
         Path prefix = Path.of(URI.create(flink.submission(queryId).resultPath()));
         Files.createDirectories(prefix);
@@ -399,9 +409,9 @@ class FullProjectAcceptanceIT {
         GRAVITINO.stubFor(com.github.tomakehurst.wiremock.client.WireMock.get(
                         urlEqualTo("/api/metalakes/acceptance/catalogs"))
                 .willReturn(aResponse().withHeader("Content-Type", "application/json").withBody("""
-                        {"code":0,"catalogs":[
-                          {"name":"sales"},
-                          {"name":"restricted","properties":{"password":"credential-value"}}
+                        {"code":0,"identifiers":[
+                          {"namespace":["acceptance"],"name":"sales"},
+                          {"namespace":["acceptance"],"name":"restricted"}
                         ]}
                         """)));
         GRAVITINO.stubFor(com.github.tomakehurst.wiremock.client.WireMock.get(

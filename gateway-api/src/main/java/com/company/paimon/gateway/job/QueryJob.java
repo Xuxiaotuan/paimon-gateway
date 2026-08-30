@@ -1,5 +1,7 @@
 package com.company.paimon.gateway.job;
 
+import com.company.paimon.gateway.execution.ExecutionBackend;
+
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
@@ -19,7 +21,8 @@ public record QueryJob(
         Instant createdAt,
         Instant updatedAt,
         String exportFormat,
-        Integer maxRowsOverride) {
+        Integer maxRowsOverride,
+        ExecutionBackend executionBackend) {
 
     public QueryJob {
         Objects.requireNonNull(queryId, "queryId");
@@ -36,10 +39,31 @@ public record QueryJob(
         requireText(sql, "sql");
         Objects.requireNonNull(createdAt, "createdAt");
         Objects.requireNonNull(updatedAt, "updatedAt");
+        Objects.requireNonNull(executionBackend, "executionBackend");
         exportFormat = normalizeExportFormat(exportFormat);
         if (maxRowsOverride != null && maxRowsOverride < 1) {
             throw new IllegalArgumentException("maxRowsOverride must be positive");
         }
+    }
+
+    public QueryJob(
+            UUID queryId,
+            int attempt,
+            QueryStatus status,
+            String intent,
+            String requesterId,
+            String tenantId,
+            String policySnapshot,
+            String catalog,
+            String schema,
+            String sql,
+            String crName,
+            Instant createdAt,
+            Instant updatedAt,
+            String exportFormat,
+            Integer maxRowsOverride) {
+        this(queryId, attempt, status, intent, requesterId, tenantId, policySnapshot, catalog, schema, sql,
+                crName, createdAt, updatedAt, exportFormat, maxRowsOverride, ExecutionBackend.FLINK);
     }
 
     public QueryJob(
@@ -85,7 +109,8 @@ public record QueryJob(
                 createdAt,
                 updatedAt,
                 exportFormat,
-                maxRowsOverride);
+                maxRowsOverride,
+                executionBackend);
     }
 
     private static void requireText(String value, String name) {

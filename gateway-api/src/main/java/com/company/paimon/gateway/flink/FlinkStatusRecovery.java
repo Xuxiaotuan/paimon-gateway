@@ -1,5 +1,6 @@
 package com.company.paimon.gateway.flink;
 
+import com.company.paimon.gateway.execution.ExecutionBackend;
 import com.company.paimon.gateway.job.QueryJob;
 import com.company.paimon.gateway.job.QueryJobStore;
 import org.slf4j.Logger;
@@ -64,7 +65,7 @@ public final class FlinkStatusRecovery {
         try {
             Instant now = clock.instant();
             int applied = 0;
-            for (QueryJob job : store.claimReconciliation(now, now.plusSeconds(30), batchSize)) {
+            for (QueryJob job : store.claimReconciliation(ExecutionBackend.FLINK, now, now.plusSeconds(30), batchSize)) {
                 try {
                     if (flink.resource(job).flatMap(resource -> reconciler.reconcile(job, resource)).isPresent()) {
                         applied++;

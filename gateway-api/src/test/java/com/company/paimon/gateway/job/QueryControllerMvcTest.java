@@ -1,6 +1,7 @@
 package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.audit.QueryAuditService;
+import com.company.paimon.gateway.execution.QueryExecutionEventService;
 import com.company.paimon.gateway.auth.SecurityConfig;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.policy.TablePolicyService;
@@ -26,6 +27,7 @@ import org.springframework.test.web.servlet.MvcResult;
 import javax.sql.DataSource;
 import java.net.URI;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -51,6 +53,9 @@ class QueryControllerMvcTest {
 
     @Autowired
     private RecordingFlinkJobGateway flink;
+
+    @Autowired
+    private JobTokenService jobTokens;
 
     @Autowired
     private JdbcTemplate jdbc;
@@ -163,7 +168,7 @@ class QueryControllerMvcTest {
         String queryId = queryId(submit("request-key-runtime", "{\"intent\":\"PREVIEW\",\"policySnapshot\":\"{}\",\"catalog\":\"sales\",\"schema\":\"reporting\",\"sql\":\"SELECT order_id FROM orders LIMIT 10\"}").andReturn());
         String jobToken = flink.submissions.get(0).jobToken();
 
-        mvc.perform(get("/internal/query-jobs/{queryId}/attempts/{attempt}/runtime-descriptor", queryId, 0)
+        MvcResult descriptor = mvc.perform(get("/internal/query-jobs/{queryId}/attempts/{attempt}/runtime-descriptor", queryId, 0)
                         .header("X-Job-Token", jobToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.queryId").value(queryId))
@@ -177,10 +182,13 @@ class QueryControllerMvcTest {
                 .andExpect(jsonPath("$.exportFormat").value("CSV"))
                 .andExpect(jsonPath("$.resultPath").value(
                         "file:///shared/results/queries/trusted-tenant/" + queryId + "/0/"))
-                .andExpect(jsonPath("$.maxRows").value(100))
+                .andExpect(jsonPath("$.maxRows").value(1000))
                 .andExpect(jsonPath("$.callbackUrl").value("http://localhost:8080/internal/query-events"))
-                .andExpect(jsonPath("$.jobToken").value(jobToken))
-                .andExpect(jsonPath("$.catalogProperties").doesNotExist());
+                .andExpect(jsonPath("$.catalogProperties").doesNotExist())
+                .andReturn();
+        QueryJob job = flink.submissions.get(0).job();
+        String descriptorToken = JsonPath.read(descriptor.getResponse().getContentAsString(), "$.jobToken");
+        assertThat(jobTokens.verifies(job, descriptorToken)).isTrue();
 
         mvc.perform(get("/internal/query-jobs/{queryId}/attempts/{attempt}/runtime-descriptor", queryId, 0)
                         .header("X-Job-Token", "invalid-token"))
@@ -240,6 +248,11 @@ class QueryControllerMvcTest {
         }
 
         @Bean
+        JobTokenService jobTokenService(Clock clock) {
+            return new JobTokenService("mvc-test-secret", clock, Duration.ofHours(24));
+        }
+
+        @Bean
         TablePolicyService tablePolicyService(JdbcTemplate jdbc, ObjectMapper json, Clock clock) {
             return new TablePolicyService(jdbc, json, clock);
         }
@@ -256,13 +269,19 @@ class QueryControllerMvcTest {
 
         @Bean
         @Primary
-        QuerySubmissionService querySubmissionService(RecordingFlinkJobGateway flinkJobGateway, Clock clock) {
+        QuerySubmissionService querySubmissionService(
+                RecordingFlinkJobGateway flinkJobGateway, JobTokenService jobTokenService, Clock clock) {
             return new QuerySubmissionService(
                     new InMemoryQueryJobTransitionStore(),
                     flinkJobGateway,
                     new ResultPathFactory(URI.create("file:///shared/results/")),
-                    new JobTokenService("mvc-test-secret"),
+                    jobTokenService,
                     clock);
+        }
+
+        @Bean
+        QueryExecutionEventService queryExecutionEventService(QuerySubmissionService submissions) {
+            return submissions.executionEvents();
         }
     }
 
@@ -284,7 +303,7 @@ class QueryControllerMvcTest {
 
         @Override
         public void submit(QueryJob job, String resultPath, String jobToken) {
-            submissions.add(new FlinkSubmission(job.queryId(), resultPath, job.requesterId(), jobToken));
+            submissions.add(new FlinkSubmission(job.queryId(), resultPath, job.requesterId(), jobToken, job));
         }
 
         @Override
@@ -296,6 +315,7 @@ class QueryControllerMvcTest {
         }
     }
 
-    private record FlinkSubmission(UUID queryId, String resultPath, String requesterId, String jobToken) {
+    private record FlinkSubmission(
+            UUID queryId, String resultPath, String requesterId, String jobToken, QueryJob job) {
     }
 }

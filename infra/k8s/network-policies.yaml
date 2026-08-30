@@ -84,6 +84,13 @@ spec:
         - protocol: TCP
           port: 8090
     - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pekko-query-server
+      ports:
+        - protocol: TCP
+          port: 8091
+    - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
@@ -117,9 +124,48 @@ spec:
         - podSelector:
             matchLabels:
               paimon.company.com/runtime: flink
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pekko-query-server
       ports:
         - protocol: TCP
           port: 8090
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pekko-query-server
+  namespace: paimon-gateway
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pekko-query-server
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway-api
+      ports:
+        - protocol: TCP
+          port: 8091
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gravitino
+      ports:
+        - protocol: TCP
+          port: 8090
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

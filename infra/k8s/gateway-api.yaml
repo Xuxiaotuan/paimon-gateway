@@ -74,6 +74,11 @@ spec:
                 secretKeyRef:
                   name: paimon-gateway-secrets
                   key: bootstrap-password
+            - name: PEKKO_QUERY_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: paimon-gateway-secrets
+                  key: pekko-service-token
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

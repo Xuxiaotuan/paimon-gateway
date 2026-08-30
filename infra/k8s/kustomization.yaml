@@ -10,6 +10,7 @@ resources:
   - rbac.yaml
   - gateway-api.yaml
   - gateway-web.yaml
+  - pekko-query-server.yaml
   - flink-session.yaml
   - ingress.yaml
   - network-policies.yaml

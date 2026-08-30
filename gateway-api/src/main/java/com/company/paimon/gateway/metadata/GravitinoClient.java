@@ -33,7 +33,7 @@ public final class GravitinoClient {
                 .uri(uriBuilder -> uriBuilder.pathSegment("api", "metalakes", metalake, "catalogs").build())
                 .retrieve()
                 .body(JsonNode.class);
-        return names(response, "catalogs");
+        return names(response, "identifiers");
     }
 
     List<String> listSchemas(String catalog) {

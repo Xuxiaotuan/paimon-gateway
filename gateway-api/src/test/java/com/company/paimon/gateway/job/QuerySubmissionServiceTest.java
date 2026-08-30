@@ -1,6 +1,9 @@
 package com.company.paimon.gateway.job;
 
 import com.company.paimon.gateway.audit.QueryAuditService;
+import com.company.paimon.gateway.execution.ExecutionBackend;
+import com.company.paimon.gateway.execution.QueryExecutionBackend;
+import com.company.paimon.gateway.execution.QueryExecutionRouter;
 import com.company.paimon.gateway.result.ResultPathFactory;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import org.junit.jupiter.api.Test;
@@ -16,6 +19,7 @@ import java.time.ZoneId;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.UUID;
@@ -55,6 +59,26 @@ class QuerySubmissionServiceTest {
         assertThat(flink.submissions).containsExactly(new FlinkSubmission(
                 job.queryId(), job.attempt(), "file:///shared/results/queries/tenant-a/" + job.queryId() + "/0/"));
         assertThat(store.find(job.queryId(), job.attempt())).isEqualTo(job);
+    }
+
+    @Test
+    void configuredPreviewBackendIsPersistedAndUsedForDispatch() {
+        RecordingExecutionBackend flinkBackend = new RecordingExecutionBackend(ExecutionBackend.FLINK);
+        RecordingExecutionBackend pekkoBackend = new RecordingExecutionBackend(ExecutionBackend.PEKKO);
+        QuerySubmissionService routed = new QuerySubmissionService(
+                new InMemoryQueryJobTransitionStore(),
+                new QueryExecutionRouter(ExecutionBackend.PEKKO, Map.of(
+                        ExecutionBackend.FLINK, flinkBackend,
+                        ExecutionBackend.PEKKO, pekkoBackend)),
+                new ResultPathFactory(URI.create("file:///shared/results/")),
+                new JobTokenService("test-signing-secret"),
+                Clock.fixed(Instant.parse("2026-08-15T03:00:00Z"), ZoneOffset.UTC));
+
+        QueryJob job = routed.submit(submission("pekko-preview"));
+
+        assertThat(job.executionBackend()).isEqualTo(ExecutionBackend.PEKKO);
+        assertThat(pekkoBackend.submitted).containsExactly(job);
+        assertThat(flinkBackend.submitted).isEmpty();
     }
 
     @Test
@@ -257,7 +281,7 @@ class QuerySubmissionServiceTest {
         assertThat(descriptor.metalake()).isEqualTo("default");
         assertThat(descriptor.exportFormat()).isEqualTo("CSV");
         assertThat(descriptor.resultPath()).isEqualTo("file:///shared/results/queries/tenant-a/" + submitted.queryId() + "/0/");
-        assertThat(descriptor.maxRows()).isEqualTo(100);
+        assertThat(descriptor.maxRows()).isEqualTo(1_000);
         assertThat(descriptor.callbackUrl()).isEqualTo("http://localhost:8080/internal/query-events");
         assertThat(descriptor.jobToken()).isEqualTo(service.jobToken(submitted));
     }
@@ -588,6 +612,29 @@ class QuerySubmissionServiceTest {
             return target.submit(submission);
         } catch (RuntimeException failure) {
             return failure;
+        }
+    }
+
+    private static final class RecordingExecutionBackend implements QueryExecutionBackend {
+        private final ExecutionBackend type;
+        private final List<QueryJob> submitted = new ArrayList<>();
+
+        private RecordingExecutionBackend(ExecutionBackend type) {
+            this.type = type;
+        }
+
+        @Override
+        public ExecutionBackend type() {
+            return type;
+        }
+
+        @Override
+        public void submit(QueryJob job, String resultPath, String jobToken) {
+            submitted.add(job);
+        }
+
+        @Override
+        public void cancel(QueryJob job) {
         }
     }
 

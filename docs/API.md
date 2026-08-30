@@ -110,6 +110,8 @@ Idempotency-Key: client-generated-stable-key
 
 用户 intent 只能是 `PREVIEW` 或 `EXPORT`；`RUNTIME_METADATA` 仅供服务端。SQL 只允许单条 `SELECT`、`SHOW` 或 `DESCRIBE`，拒绝注释拼接、多语句和写操作。Preview 被服务端重写/限制为最多 1,000 行，客户端参数不能扩大上限。Export 格式为 `CSV` 或 `PARQUET`，空值按 Runner 默认 `CSV` 处理。
 
+当 `gateway.execution.preview-backend=pekko` 且 `pekko.enabled=true` 时，新 PREVIEW 的执行子集为单表 `SELECT` + 投影 + `WHERE` + `LIMIT`。`JOIN`、聚合、`DISTINCT`、排序、子查询、CTE、集合运算、窗口和写操作不支持；规划期失败且不会打开 Paimon split。`preview-backend` 只影响新 attempt，已有 PEKKO 仍按持久化后端处理。EXPORT 仍必须使用 Flink，不会路由到 Pekko。公共请求/状态/取消/下载字段不暴露内部后端。
+
 策略必须允许 intent；启用 `requiresPartitionPredicate` 时 SQL 必须包含规定分区键约束。Gateway 保存服务端批准 SQL 和策略快照，但查询列表/详情不返回 SQL、快照、CR 名、结果 URI、Job Token 或 Catalog 凭据。
 
 成功返回 202：
@@ -153,7 +155,7 @@ Idempotency-Key: client-generated-stable-key
 
 `POST /api/queries/{queryId}/cancel?attempt=0`
 
-接受后返回 202 空响应。终态不可取消并返回 409。取消先持久化 `CANCELLED` 和待清理动作，再删除 Flink 资源、撤销结果并清理文件；部分失败由后台恢复重试。
+接受后返回 202 空响应。终态不可取消并返回 409。取消先持久化 `CANCELLED` 和待清理动作，再按已持久化后端删除 Flink 资源或中断 Pekko HTTP/DELETE，撤销结果并清理文件；部分失败由后台恢复重试。
 
 ### 下载
 
@@ -197,6 +199,23 @@ PUT 请求：
 `auditId, tenantId, requesterId, eventType, queryId, attempt, sqlSha256, sqlSummary, detail, createdAt`。
 
 SQL 审计只保存 SHA-256 与最长 256 字符的规范化摘要，不应视为完整 SQL 归档。查询按当前 JWT 租户隔离。
+
+## 内部 Pekko Query Server API
+
+这些端点只允许 Gateway 经内部网络访问；不得经 Web、Ingress 或公网暴露。健康端点例外，不要求 token，但仍只能位于内部网络。
+
+- `GET /health/live`
+- `GET /health/ready`
+- `POST /internal/v1/queries`，Header `Authorization: Bearer <service-token>`
+- `DELETE /internal/v1/queries/{queryId}/attempts/{attempt}`，同一 Bearer token
+
+POST 协议版本固定为 `"1"`，内部 attempt 从 1 开始；Gateway 公共/持久化 attempt 仍从 0 开始。成功返回 chunked JSON：
+
+```json
+{"columns":["id","name"],"types":["INT NOT NULL","STRING"],"rows":[[2,"beta"]],"truncated":false}
+```
+
+稳定错误 code：`INVALID_REQUEST | INVALID_SQL | UNSUPPORTED_SQL | TABLE_NOT_FOUND | SNAPSHOT_NOT_FOUND | UNSUPPORTED_TYPE | SCAN_LIMIT_EXCEEDED | TIMEOUT | OVERLOADED | CATALOG_UNAVAILABLE | INTERNAL_EXECUTION_ERROR`。错误包含安全 message 与 correlationId；不返回 SQL、路径、凭据或堆栈。取消成功返回 200，保持幂等。
 
 ## 内部 Runner API
 

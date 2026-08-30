@@ -1,5 +1,5 @@
 import { createPinia } from 'pinia'
-import { render, screen } from '@testing-library/vue'
+import { fireEvent, render, screen } from '@testing-library/vue'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { describe, expect, it } from 'vitest'
@@ -38,5 +38,12 @@ describe('AppLayout operations navigation', () => {
     ])
     expect(screen.getByRole('main')).not.toBeNull()
     expect(screen.getByRole('button', { name: '退出登录' })).not.toBeNull()
+
+    const menuToggle = screen.getByRole('button', { name: '打开主导航' })
+    expect(menuToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(navigation.getAttribute('data-mobile-open')).toBe('false')
+    await fireEvent.click(menuToggle)
+    expect(screen.getByRole('button', { name: '关闭主导航' }).getAttribute('aria-expanded')).toBe('true')
+    expect(navigation.getAttribute('data-mobile-open')).toBe('true')
   })
 })

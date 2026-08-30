@@ -1,7 +1,7 @@
 name: paimon-gateway
 
-# Control-plane/API/UI smoke only. Query execution still requires a Kubernetes
-# cluster with Flink Operator and a RWX volume shared with Flink pods.
+# Local PREVIEW uses the single-node Pekko service and a real filesystem Paimon
+# fixture. EXPORT and runtime metadata still require Flink/Kubernetes.
 services:
   postgresql:
     image: postgres:16.10-alpine3.22
@@ -64,6 +64,14 @@ services:
       FLINK_SESSION_DEPLOYMENT_NAME: paimon-query-session
       FLINK_SERVICE_ACCOUNT: flink-runtime
       MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: "true"
+      GATEWAY_PREVIEW_BACKEND: ${GATEWAY_PREVIEW_BACKEND:-pekko}
+      GATEWAY_EXECUTION_PREVIEW_BACKEND: ${GATEWAY_PREVIEW_BACKEND:-pekko}
+      PEKKO_ENABLED: ${PEKKO_ENABLED:-true}
+      PEKKO_QUERY_BASE_URL: http://pekko-query-server:8091
+      PEKKO_QUERY_SERVICE_TOKEN: ${PEKKO_QUERY_SERVICE_TOKEN:-task-10-compose-test-token}
+      PEKKO_QUERY_TIMEOUT: 30s
+      PEKKO_QUERY_MAX_RESULT_BYTES: "2097152"
+      RUNTIME_DESCRIPTOR_MAX_ROWS: "1000"
     volumes:
       - query-results:/results
     depends_on:
@@ -71,6 +79,42 @@ services:
         condition: service_healthy
       gravitino:
         condition: service_healthy
+      pekko-query-server:
+        condition: service_healthy
+    networks: [backend]
+    restart: unless-stopped
+
+  paimon-fixture:
+    image: paimon-pekko-fixture:1.0.0
+    build:
+      context: ..
+      dockerfile: pekko-query-server/Dockerfile
+      target: fixture
+    command: ["/warehouse"]
+    volumes:
+      - paimon-warehouse:/warehouse
+    networks: [backend]
+    restart: "no"
+
+  pekko-query-server:
+    image: paimon-pekko-query-server:1.0.0
+    build:
+      context: ..
+      dockerfile: pekko-query-server/Dockerfile
+      target: runtime
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    environment:
+      PEKKO_QUERY_SERVICE_TOKEN: ${PEKKO_QUERY_SERVICE_TOKEN:-task-10-compose-test-token}
+      PEKKO_QUERY_E2E_READ_HOOK_ENABLED: ${PEKKO_QUERY_E2E_READ_HOOK_ENABLED:-false}
+      PEKKO_QUERY_E2E_READ_HOOK_CONFIRMATION: ${PEKKO_QUERY_E2E_READ_HOOK_CONFIRMATION:-disabled}
+    volumes:
+      - ./pekko/application-compose.conf:/etc/paimon-query/application-prod.conf:ro
+      - paimon-warehouse:/warehouse:ro
+    depends_on:
+      paimon-fixture:
+        condition: service_completed_successfully
     networks: [backend]
     restart: unless-stopped
 
@@ -93,6 +137,7 @@ volumes:
   postgresql-data:
   gravitino-data:
   query-results:
+  paimon-warehouse:
 
 networks:
   backend:

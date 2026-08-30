@@ -78,6 +78,24 @@ describe('SqlWorkbenchView', () => {
     else Object.defineProperty(URL, 'revokeObjectURL', revokeObjectUrlDescriptor)
   })
 
+  it('exposes a query-first workbench structure', async () => {
+    await renderReady(async (input) => {
+      throw new Error(`Unexpected request: ${urlOf(input)}`)
+    })
+
+    expect(screen.getByRole('region', { name: '查询上下文' })).not.toBeNull()
+    expect(screen.getByRole('region', { name: 'SQL 编辑器' })).not.toBeNull()
+    expect(screen.getByRole('region', { name: '查询状态与结果' })).not.toBeNull()
+  })
+
+  it('marks the SQL input as a dark surface so shared hover styles leave it untouched', async () => {
+    await renderReady(async (input) => {
+      throw new Error(`Unexpected request: ${urlOf(input)}`)
+    })
+
+    expect(screen.getByLabelText('SQL').getAttribute('data-surface')).toBe('dark')
+  })
+
   it('submits an exact authority-free preview request and prevents duplicate submission', async () => {
     const submission = deferred<Response>()
     const { fetchMock } = await renderReady(async (input) => {

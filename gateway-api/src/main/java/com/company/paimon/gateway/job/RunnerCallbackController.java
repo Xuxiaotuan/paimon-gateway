@@ -1,5 +1,6 @@
 package com.company.paimon.gateway.job;
 
+import com.company.paimon.gateway.execution.QueryExecutionEventService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -14,16 +15,16 @@ import java.util.Objects;
 @RequestMapping("/internal/query-events")
 public final class RunnerCallbackController {
 
-    private final QuerySubmissionService submissions;
+    private final QueryExecutionEventService events;
 
-    public RunnerCallbackController(QuerySubmissionService submissions) {
-        this.submissions = Objects.requireNonNull(submissions, "submissions");
+    public RunnerCallbackController(QueryExecutionEventService events) {
+        this.events = Objects.requireNonNull(events, "events");
     }
 
     @PostMapping
     public ResponseEntity<Map<String, Boolean>> apply(@RequestBody QueryCallback callback) {
         try {
-            QueryJobTransitionResult result = submissions.applyCallback(callback);
+            QueryJobTransitionResult result = events.apply(callback);
             return ResponseEntity.ok(Map.of("applied", result.applied()));
         } catch (SecurityException exception) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();

@@ -230,7 +230,7 @@ class SqlPlannerSpec extends AnyWordSpec with Matchers with OptionValues {
       snapshot: Option[Long] = None,
       catalog: String = "paimon",
       database: String = "default"): QueryRequest = QueryRequest(
-    protocolVersion = "1",
+    protocolVersion = "2",
     queryId = identity.queryId,
     attempt = identity.attempt,
     tenantId = "tenant-a",

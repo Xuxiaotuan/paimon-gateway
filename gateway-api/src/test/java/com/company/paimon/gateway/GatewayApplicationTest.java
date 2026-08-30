@@ -5,6 +5,7 @@ import com.company.paimon.gateway.flink.Fabric8FlinkJobGateway;
 import com.company.paimon.gateway.flink.FlinkJobGateway;
 import com.company.paimon.gateway.flink.FlinkStatusRecovery;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -32,6 +33,9 @@ class GatewayApplicationTest {
     @Autowired
     private ScheduledAnnotationBeanPostProcessor scheduledTasks;
 
+    @Autowired
+    private MeterRegistry meterRegistry;
+
     @Test
     void contextLoads() {
         assertThat(flinkJobGateway).isInstanceOf(Fabric8FlinkJobGateway.class);
@@ -39,6 +43,10 @@ class GatewayApplicationTest {
         assertThat(scheduledTasks.getScheduledTasks())
                 .anySatisfy(task -> assertThat(task.toString())
                         .contains("FlinkStatusRecovery.recoverScheduled"));
+        assertThat(meterRegistry.find("paimon.gateway.query.dispatch.executor.active").gauge()).isNotNull();
+        assertThat(meterRegistry.find("paimon.gateway.query.dispatch.executor.queue.size").gauge()).isNotNull();
+        assertThat(meterRegistry.find("paimon.gateway.query.dispatch.enqueue").counters()).hasSize(2);
+        assertThat(meterRegistry.find("paimon.gateway.query.dispatch.execution").counters()).hasSize(3);
     }
 
     @Test

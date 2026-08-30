@@ -42,7 +42,7 @@ class QueryRoutesSpec extends AnyWordSpec with Matchers with ScalatestRouteTest 
   }
 
   "POST /internal/v1/queries" should {
-    "stream the executor entity for an authorized version 1 request" in {
+    "stream the executor entity for an authorized version 2 request" in {
       postQuery(requestEntity()) ~> authorized ~> routes(stubExecutor(Source.single(ByteString(entityJson)))) ~> check {
         status shouldBe StatusCodes.OK
         contentType.mediaType shouldBe MediaTypes.`application/json`
@@ -58,7 +58,7 @@ class QueryRoutesSpec extends AnyWordSpec with Matchers with ScalatestRouteTest 
 
     "reject an unsupported protocol version before invoking the executor" in {
       val executions = new AtomicInteger(0)
-      postQuery(requestEntity(protocolVersion = "2")) ~> authorized ~> routes(countingExecutor(executions, Source.empty)) ~> check {
+      postQuery(requestEntity(protocolVersion = "3")) ~> authorized ~> routes(countingExecutor(executions, Source.empty)) ~> check {
         status shouldBe StatusCodes.BadRequest
         executions.get() shouldBe 0
       }
@@ -74,12 +74,14 @@ class QueryRoutesSpec extends AnyWordSpec with Matchers with ScalatestRouteTest 
 
     "reject requested limits above configured maxima before invoking the executor" in {
       val executions = new AtomicInteger(0)
-      val settings = testSettings(maxRows = 10, maxTimeoutMillis = 20, maxSplits = 3, maxParallelism = 1)
+      val settings = testSettings(
+        maxRows = 10, maxTimeoutMillis = 20, maxSplits = 3, maxParallelism = 1, maxResultBytes = 100)
       val invalidRequests = Seq(
-        requestEntity(limits = QueryLimits(11, 20, 3, 1)),
-        requestEntity(limits = QueryLimits(10, 21, 3, 1)),
-        requestEntity(limits = QueryLimits(10, 20, 4, 1)),
-        requestEntity(limits = QueryLimits(10, 20, 3, 2)))
+        requestEntity(limits = QueryLimits(11, 20, 3, 1, 100)),
+        requestEntity(limits = QueryLimits(10, 21, 3, 1, 100)),
+        requestEntity(limits = QueryLimits(10, 20, 4, 1, 100)),
+        requestEntity(limits = QueryLimits(10, 20, 3, 2, 100)),
+        requestEntity(limits = QueryLimits(10, 20, 3, 1, 101)))
 
       invalidRequests.foreach { entity =>
         postQuery(entity) ~> authorized ~> routes(countingExecutor(executions, Source.empty), settings = settings) ~> check {
@@ -284,9 +286,9 @@ class QueryRoutesSpec extends AnyWordSpec with Matchers with ScalatestRouteTest 
     }
 
   private def requestEntity(
-      protocolVersion: String = "1",
+      protocolVersion: String = "2",
       queryId: UUID = UUID.randomUUID(),
-      limits: QueryLimits = QueryLimits(1000, 30000, 256, 4)): RequestEntity = {
+      limits: QueryLimits = QueryLimits(1000, 30000, 256, 4, 2097152)): RequestEntity = {
     val json = JsObject(
       "protocolVersion" -> JsString(protocolVersion),
       "queryId" -> JsString(queryId.toString),
@@ -300,7 +302,8 @@ class QueryRoutesSpec extends AnyWordSpec with Matchers with ScalatestRouteTest 
         "maxRows" -> JsNumber(limits.maxRows),
         "timeoutMillis" -> JsNumber(limits.timeoutMillis),
         "maxSplits" -> JsNumber(limits.maxSplits),
-        "parallelism" -> JsNumber(limits.parallelism)))
+        "parallelism" -> JsNumber(limits.parallelism),
+        "maxResultBytes" -> JsNumber(limits.maxResultBytes)))
     HttpEntity(ContentTypes.`application/json`, json.compactPrint)
   }
 
@@ -312,6 +315,9 @@ class QueryRoutesSpec extends AnyWordSpec with Matchers with ScalatestRouteTest 
       maxTimeoutMillis: Long = 30000,
       maxSplits: Int = 256,
       maxParallelism: Int = 4,
-      maxActiveQueries: Int = 4): ServerSettings =
-    ServerSettings("127.0.0.1", 8091, "test-token", maxRequestBytes, maxRows, maxTimeoutMillis, maxSplits, maxParallelism, maxActiveQueries)
+      maxActiveQueries: Int = 4,
+      maxResultBytes: Long = 2097152): ServerSettings =
+    ServerSettings(
+      "127.0.0.1", 8091, "test-token", maxRequestBytes, maxRows, maxTimeoutMillis,
+      maxSplits, maxParallelism, maxActiveQueries, maxResultBytes)
 }

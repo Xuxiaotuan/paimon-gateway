@@ -15,6 +15,7 @@
 | 6 元数据与 SQL 工作台 | 完成 | 懒加载元数据、Preview/Export、轮询和有界结果处理 |
 | 7 运维控制台 | 完成 | Jobs、Policies、Audit、Dashboard |
 | 7A Flink 恢复 | 完成 | 可配置 Runner、限时 Job Token、dispatch/cancel/status 持久恢复、V11 lease |
+| 7B Pekko 稳定性 | 完成 | 提交事务落库后异步 dispatch、Outbox 恢复、协议 v2、PQS 源端结果字节限制、Gateway 完整流复核和低基数投递指标 |
 | 8 部署包 | 自动化已交付 | 可执行 JAR、Gateway/Web/QueryRunner/Gravitino/Pekko Query Server 五个服务镜像、Compose、Kustomize、RBAC/NetworkPolicy/RWX/Ingress；另有 test-only fixture 镜像；静态检查通过 |
 | 9 验收 | 本机 Live 已完成 | Gateway/Runner/Web、纵向验收、JAR/部署/门禁/secret scan；OrbStack Pekko-only Live 已通过，Flink Live 未运行 |
 | 10 文档 | 完成 | 入口、架构/API/配置/部署/运维、迁移、回滚、排障和证据边界 |
@@ -33,6 +34,8 @@
 - 部署静态验证、Live 负向门禁、Bash 语法、JAR 内容、Secret/Token/本机路径和 `git diff --check` 通过。
 
 测试数量是当时基线，不是固定验收常量；后续应以 CI 命令输出和 [Pekko 验收报告](../reports/2026-08-29-pekko-paimon-sql-engine.md) 为准。Task 9 的自动化、后续目标绑定修复和本机 OrbStack Pekko-only Live 已交付；Flink/生产 Live tier 仍为 `external_blocked`。
+
+2026-08-30 的 7B 当前工作树回归证据：Gateway 执行 311 项、0 失败（1 项按设计跳过），Pekko Query Server 164 项通过、QueryRunner 18 项通过、Web 118 项通过且生产构建成功；base 与 OrbStack overlay 均可由 `kubectl kustomize` 渲染。该证据证明仓库级回归与静态部署契约，不代表重新执行了 Kubernetes Live 或生产压力测试。
 
 ## external_blocked
 

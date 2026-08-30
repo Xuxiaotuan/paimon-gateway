@@ -212,6 +212,7 @@ paimon-query-server {
   internal-port = 8091
   service-token = ${?PEKKO_QUERY_SERVICE_TOKEN}
   max-request-bytes = 65536
+  max-result-bytes = 2097152
   max-rows = 1000
   max-timeout-millis = 30000
   max-splits = 256

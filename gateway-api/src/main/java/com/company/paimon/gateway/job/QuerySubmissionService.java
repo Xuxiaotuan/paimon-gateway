@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.Executor;
 
 import static com.company.paimon.gateway.job.QueryStatus.ANALYZING;
 
@@ -39,6 +40,8 @@ public final class QuerySubmissionService {
     private final ResultAccessService resultAccess;
     private final SubmissionAudit submissionAudit;
     private final QueryExecutionEventService executionEvents;
+    private final Executor dispatchExecutor;
+    private final QueryDispatchMetrics dispatchMetrics;
 
     public QuerySubmissionService(
             QueryJobStore store,
@@ -66,6 +69,53 @@ public final class QuerySubmissionService {
         this.submissionAudit = (job, fingerprint) -> {
         };
         this.executionEvents = eventsWithoutAudit();
+        this.dispatchExecutor = null;
+        this.dispatchMetrics = QueryDispatchMetrics.noop();
+    }
+
+    QuerySubmissionService(
+            QueryJobStore store,
+            QueryExecutionRouter executionRouter,
+            ResultPathFactory resultPaths,
+            JobTokenService jobTokens,
+            Clock clock,
+            Executor dispatchExecutor) {
+        this.store = Objects.requireNonNull(store, "store");
+        this.stateMachine = new QueryJobStateMachine();
+        this.executionRouter = Objects.requireNonNull(executionRouter, "executionRouter");
+        this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
+        this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.runtimeDescriptorSettings = RuntimeDescriptorSettings.defaults();
+        this.resultAccess = null;
+        this.submissionAudit = (job, fingerprint) -> {
+        };
+        this.executionEvents = eventsWithoutAudit();
+        this.dispatchExecutor = Objects.requireNonNull(dispatchExecutor, "dispatchExecutor");
+        this.dispatchMetrics = QueryDispatchMetrics.noop();
+    }
+
+    QuerySubmissionService(
+            QueryJobStore store,
+            QueryExecutionRouter executionRouter,
+            ResultPathFactory resultPaths,
+            JobTokenService jobTokens,
+            Clock clock,
+            Executor dispatchExecutor,
+            QueryDispatchMetrics dispatchMetrics) {
+        this.store = Objects.requireNonNull(store, "store");
+        this.stateMachine = new QueryJobStateMachine();
+        this.executionRouter = Objects.requireNonNull(executionRouter, "executionRouter");
+        this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
+        this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.runtimeDescriptorSettings = RuntimeDescriptorSettings.defaults();
+        this.resultAccess = null;
+        this.submissionAudit = (job, fingerprint) -> {
+        };
+        this.executionEvents = eventsWithoutAudit();
+        this.dispatchExecutor = Objects.requireNonNull(dispatchExecutor, "dispatchExecutor");
+        this.dispatchMetrics = Objects.requireNonNull(dispatchMetrics, "dispatchMetrics");
     }
 
     public QuerySubmissionService(
@@ -86,6 +136,8 @@ public final class QuerySubmissionService {
         this.submissionAudit = (job, fingerprint) -> {
         };
         this.executionEvents = eventsWithoutAudit();
+        this.dispatchExecutor = null;
+        this.dispatchMetrics = QueryDispatchMetrics.noop();
     }
 
     public QuerySubmissionService(
@@ -107,6 +159,8 @@ public final class QuerySubmissionService {
         this.submissionAudit = (job, fingerprint) -> {
         };
         this.executionEvents = eventsWithoutAudit();
+        this.dispatchExecutor = null;
+        this.dispatchMetrics = QueryDispatchMetrics.noop();
     }
 
     public QuerySubmissionService(
@@ -135,6 +189,8 @@ public final class QuerySubmissionService {
                 this.resultAccess,
                 requiredAudit,
                 TransactionOperations.withoutTransaction());
+        this.dispatchExecutor = null;
+        this.dispatchMetrics = QueryDispatchMetrics.noop();
     }
 
     public QuerySubmissionService(
@@ -164,6 +220,8 @@ public final class QuerySubmissionService {
                 this.resultAccess,
                 requiredAudit,
                 new TransactionTemplate(Objects.requireNonNull(transactionManager, "transactionManager")));
+        this.dispatchExecutor = null;
+        this.dispatchMetrics = QueryDispatchMetrics.noop();
     }
 
     public QuerySubmissionService(
@@ -186,6 +244,34 @@ public final class QuerySubmissionService {
         this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
         this.submissionAudit = Objects.requireNonNull(audit, "audit")::recordSubmitted;
         this.executionEvents = Objects.requireNonNull(executionEvents, "executionEvents");
+        this.dispatchExecutor = null;
+        this.dispatchMetrics = QueryDispatchMetrics.noop();
+    }
+
+    public QuerySubmissionService(
+            QueryJobStore store,
+            QueryExecutionRouter executionRouter,
+            ResultPathFactory resultPaths,
+            JobTokenService jobTokens,
+            Clock clock,
+            RuntimeDescriptorSettings runtimeDescriptorSettings,
+            ResultAccessService resultAccess,
+            QueryAuditService audit,
+            QueryExecutionEventService executionEvents,
+            Executor dispatchExecutor,
+            QueryDispatchMetrics dispatchMetrics) {
+        this.store = Objects.requireNonNull(store, "store");
+        this.stateMachine = new QueryJobStateMachine();
+        this.executionRouter = Objects.requireNonNull(executionRouter, "executionRouter");
+        this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
+        this.jobTokens = Objects.requireNonNull(jobTokens, "jobTokens");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.runtimeDescriptorSettings = Objects.requireNonNull(runtimeDescriptorSettings, "runtimeDescriptorSettings");
+        this.resultAccess = Objects.requireNonNull(resultAccess, "resultAccess");
+        this.submissionAudit = Objects.requireNonNull(audit, "audit")::recordSubmitted;
+        this.executionEvents = Objects.requireNonNull(executionEvents, "executionEvents");
+        this.dispatchExecutor = Objects.requireNonNull(dispatchExecutor, "dispatchExecutor");
+        this.dispatchMetrics = Objects.requireNonNull(dispatchMetrics, "dispatchMetrics");
     }
 
     public QuerySubmissionService(
@@ -215,6 +301,8 @@ public final class QuerySubmissionService {
                 this.resultAccess,
                 requiredAudit,
                 new TransactionTemplate(Objects.requireNonNull(transactionManager, "transactionManager")));
+        this.dispatchExecutor = null;
+        this.dispatchMetrics = QueryDispatchMetrics.noop();
     }
 
     public QueryJob submit(QuerySubmission submission) {
@@ -233,7 +321,11 @@ public final class QuerySubmissionService {
                 fingerprint,
                 submissionAudit::record);
         QueryJob submitted = claim.job();
-        dispatch(submitted);
+        if (dispatchExecutor == null) {
+            dispatch(submitted);
+        } else {
+            scheduleDispatch(submitted);
+        }
         return submitted;
     }
 
@@ -364,6 +456,29 @@ public final class QuerySubmissionService {
             return false;
         }
         return true;
+    }
+
+    private void scheduleDispatch(QueryJob job) {
+        try {
+            dispatchExecutor.execute(() -> {
+                try {
+                    if (dispatch(job)) {
+                        dispatchMetrics.dispatched();
+                    } else {
+                        dispatchMetrics.skipped();
+                    }
+                } catch (RuntimeException failure) {
+                    dispatchMetrics.failed();
+                    LOG.warn("Query dispatch failed for query {}/{}; durable recovery will retry ({})",
+                            job.queryId(), job.attempt(), failure.getClass().getSimpleName());
+                }
+            });
+            dispatchMetrics.queued();
+        } catch (RuntimeException rejected) {
+            dispatchMetrics.rejected();
+            LOG.warn("Query dispatch could not be queued for query {}/{}; durable recovery will retry ({})",
+                    job.queryId(), job.attempt(), rejected.getClass().getSimpleName());
+        }
     }
 
     private void compensateCancellation(QueryJob job) {

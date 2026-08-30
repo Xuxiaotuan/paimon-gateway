@@ -256,7 +256,7 @@ class PaimonScanPlannerSpec extends AnyWordSpec with Matchers with EitherValues 
 
     def physical(sql: String, snapshot: Option[Long]): Either[EngineError, PhysicalQuery] =
       new SqlPlanner(registry).plan(QueryRequest(
-        protocolVersion = "1",
+        protocolVersion = "2",
         queryId = identity.queryId,
         attempt = identity.attempt,
         tenantId = "tenant-a",

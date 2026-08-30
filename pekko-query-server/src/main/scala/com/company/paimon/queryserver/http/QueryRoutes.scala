@@ -100,7 +100,7 @@ final class QueryRoutes(
   }
 
   private def validate(request: QueryRequest): Option[String] = {
-    if (request.protocolVersion != "1") Some("Unsupported protocol version")
+    if (request.protocolVersion != "2") Some("Unsupported protocol version")
     else if (request.attempt < 1) Some("Attempt must be positive")
     else if (Option(request.tenantId).forall(_.trim.isEmpty)) Some("tenantId must not be blank")
     else if (Option(request.catalog).forall(_.trim.isEmpty)) Some("catalog must not be blank")
@@ -110,6 +110,7 @@ final class QueryRoutes(
     else if (request.limits.timeoutMillis <= 0 || request.limits.timeoutMillis > settings.maxTimeoutMillis) Some("timeoutMillis exceeds configured maximum")
     else if (request.limits.maxSplits <= 0 || request.limits.maxSplits > settings.maxSplits) Some("maxSplits exceeds configured maximum")
     else if (request.limits.parallelism <= 0 || request.limits.parallelism > settings.maxParallelism) Some("parallelism exceeds configured maximum")
+    else if (request.limits.maxResultBytes <= 0 || request.limits.maxResultBytes > settings.maxResultBytes) Some("maxResultBytes exceeds configured maximum")
     else None
   }
 

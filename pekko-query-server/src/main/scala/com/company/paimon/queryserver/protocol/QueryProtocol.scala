@@ -4,7 +4,12 @@ import spray.json._
 
 import java.util.UUID
 
-final case class QueryLimits(maxRows: Int, timeoutMillis: Long, maxSplits: Int, parallelism: Int)
+final case class QueryLimits(
+    maxRows: Int,
+    timeoutMillis: Long,
+    maxSplits: Int,
+    parallelism: Int,
+    maxResultBytes: Long = 2097152L)
 
 final case class QueryRequest(
     protocolVersion: String,
@@ -35,7 +40,7 @@ object QueryJsonProtocol extends DefaultJsonProtocol {
     }
   }
 
-  implicit val queryLimitsFormat: RootJsonFormat[QueryLimits] = jsonFormat4(QueryLimits.apply)
+  implicit val queryLimitsFormat: RootJsonFormat[QueryLimits] = jsonFormat5(QueryLimits.apply)
   implicit val queryRequestFormat: RootJsonFormat[QueryRequest] = jsonFormat9(QueryRequest.apply)
   implicit val queryErrorFormat: RootJsonFormat[QueryError] = jsonFormat3(QueryError.apply)
 }

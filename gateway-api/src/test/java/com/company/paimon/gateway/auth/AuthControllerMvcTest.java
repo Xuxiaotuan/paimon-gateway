@@ -34,6 +34,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -229,7 +230,7 @@ class AuthControllerMvcTest {
     }
 
     static final class RecordingFlinkJobGateway implements FlinkJobGateway {
-        private final List<Submission> submissions = new ArrayList<>();
+        private final List<Submission> submissions = new CopyOnWriteArrayList<>();
 
         @Override
         public void submit(QueryJob job, String resultPath, String jobToken) {
@@ -244,7 +245,11 @@ class AuthControllerMvcTest {
             submissions.clear();
         }
 
-        Submission onlySubmission() {
+        Submission onlySubmission() throws InterruptedException {
+            long deadline = System.nanoTime() + java.time.Duration.ofSeconds(3).toNanos();
+            while (submissions.isEmpty() && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
             if (submissions.size() != 1) {
                 throw new AssertionError("Expected one Flink submission but found " + submissions.size());
             }

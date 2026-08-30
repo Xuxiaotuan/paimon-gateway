@@ -43,12 +43,14 @@ final case class ServerSettings(
     maxSplits: Int,
     maxParallelism: Int,
     maxActiveQueries: Int,
+    maxResultBytes: Long = 2097152L,
     catalogs: Vector[CatalogSettings] = Vector.empty,
     e2eReadHook: E2eReadHookSettings = E2eReadHookSettings.Disabled) {
   override def toString: String =
     s"ServerSettings(internalHost=$internalHost, internalPort=$internalPort, serviceToken=<redacted>, " +
       s"maxRequestBytes=$maxRequestBytes, maxRows=$maxRows, maxTimeoutMillis=$maxTimeoutMillis, " +
       s"maxSplits=$maxSplits, maxParallelism=$maxParallelism, maxActiveQueries=$maxActiveQueries, " +
+      s"maxResultBytes=$maxResultBytes, " +
       s"catalogs=<redacted>, e2eReadHookEnabled=${e2eReadHook.enabled})"
 }
 
@@ -67,6 +69,7 @@ object ServerSettings {
       maxSplits = server.getInt("max-splits"),
       maxParallelism = server.getInt("max-parallelism"),
       maxActiveQueries = server.getInt("max-active-queries"),
+      maxResultBytes = server.getBytes("max-result-bytes"),
       catalogs = readCatalogs(server),
       e2eReadHook = readE2eReadHook(server))
     validate(settings)
@@ -83,6 +86,7 @@ object ServerSettings {
     require(settings.maxSplits > 0, "paimon-query-server.max-splits must be positive")
     require(settings.maxParallelism > 0, "paimon-query-server.max-parallelism must be positive")
     require(settings.maxActiveQueries > 0, "paimon-query-server.max-active-queries must be positive")
+    require(settings.maxResultBytes > 0, "paimon-query-server.max-result-bytes must be positive")
     require(
       settings.catalogs.map(catalog => canonicalAlias(catalog.alias)).distinct.size == settings.catalogs.size,
       "paimon-query-server.catalogs must not contain duplicate aliases")

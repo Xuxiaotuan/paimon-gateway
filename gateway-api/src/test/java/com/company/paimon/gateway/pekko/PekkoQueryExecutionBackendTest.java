@@ -103,7 +103,7 @@ class PekkoQueryExecutionBackendTest {
     }
 
     @Test
-    void submitReturnsBeforeDelayedHeadersAndSendsTheExactVersionOneRequest() throws Exception {
+    void submitReturnsBeforeDelayedHeadersAndSendsTheExactVersionTwoRequest() throws Exception {
         QueryJob job = job(UUID.fromString("123e4567-e89b-12d3-a456-426614174000"));
         QueryExecutionEventService events = successfulEvents();
         PekkoQueryExecutionBackend backend = backend(Duration.ofSeconds(3), 4_096, events);
@@ -123,12 +123,13 @@ class PekkoQueryExecutionBackendTest {
         server.verify(postRequestedFor(urlEqualTo("/internal/v1/queries"))
                 .withHeader("Authorization", equalTo("Bearer " + SERVICE_TOKEN))
                 .withHeader("Content-Type", equalTo("application/json"))
-                .withRequestBody(equalTo("{\"protocolVersion\":\"1\","
+                .withRequestBody(equalTo("{\"protocolVersion\":\"2\","
                         + "\"queryId\":\"123e4567-e89b-12d3-a456-426614174000\","
                         + "\"attempt\":1,\"tenantId\":\"tenant-a\",\"catalog\":\"sales\","
                         + "\"database\":\"reporting\",\"sql\":\"SELECT id FROM orders\","
                         + "\"snapshot\":null,\"limits\":{\"maxRows\":100,"
-                        + "\"timeoutMillis\":3000,\"maxSplits\":256,\"parallelism\":4}}")));
+                        + "\"timeoutMillis\":3000,\"maxSplits\":256,\"parallelism\":4,"
+                        + "\"maxResultBytes\":2097152}}")));
         String servedRequest = server.getAllServeEvents().get(0).getRequest().getBodyAsString();
         assertThat(servedRequest).doesNotContain("job-token-must-not-leak", prefix(job), SERVICE_TOKEN);
     }

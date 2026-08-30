@@ -102,6 +102,19 @@ class PreviewJsonEncoderSpec extends AnyWordSpec with Matchers with BeforeAndAft
       body(chunks) should include("\"truncated\":false")
       body(chunks) should include("tail")
     }
+
+    "fail the stream before emitting more than the configured result-byte budget" in {
+      val failure = intercept[EngineExecutionException] {
+        drain(Source.single(Vector[Any]("x" * 200)).via(new PreviewJsonEncoder(
+          columns = Vector("value"),
+          types = Vector("STRING"),
+          maxRows = 1,
+          maxResultBytes = 64)))
+      }
+
+      failure.error.code shouldBe "SCAN_LIMIT_EXCEEDED"
+      failure.error.message shouldBe "Preview result exceeds configured byte limit"
+    }
   }
 
   private def drain(source: Source[ByteString, _]): Vector[ByteString] = {

@@ -249,6 +249,7 @@ class CatalogRegistrySpec extends AnyWordSpec with Matchers with EitherValues {
       max-splits = 256
       max-parallelism = 4
       max-active-queries = 4
+      max-result-bytes = 2097152
       $catalogs
     }
   """

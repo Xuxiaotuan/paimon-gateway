@@ -10,6 +10,7 @@ import com.company.paimon.gateway.flink.FlinkStatusReconciler;
 import com.company.paimon.gateway.flink.FlinkStatusRecovery;
 import com.company.paimon.gateway.job.JdbcQueryJobStore;
 import com.company.paimon.gateway.job.QueryDispatchRecovery;
+import com.company.paimon.gateway.job.QueryDispatchMetrics;
 import com.company.paimon.gateway.job.QueryJobStore;
 import com.company.paimon.gateway.job.JobTokenService;
 import com.company.paimon.gateway.job.QuerySubmissionService;
@@ -30,6 +31,8 @@ import com.company.paimon.gateway.result.ResultAccessService;
 import com.company.paimon.gateway.sql.SqlAnalyzer;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientBuilder;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -119,11 +122,43 @@ public class GatewayRuntimeConfiguration {
         return new PekkoExecutionLeaseGuard(store, pekkoEnabled);
     }
 
+    @Bean(name = "queryDispatchExecutor", destroyMethod = "destroy")
+    ExecutorService queryDispatchExecutor(ObjectProvider<MeterRegistry> meterRegistries) {
+        AtomicInteger sequence = new AtomicInteger();
+        ManagedGatewayExecutor executor = new ManagedGatewayExecutor(
+                4,
+                4,
+                0,
+                TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(256),
+                runnable -> {
+                    Thread thread = new Thread(runnable, "query-dispatch-" + sequence.incrementAndGet());
+                    thread.setDaemon(true);
+                    return thread;
+                },
+                new ThreadPoolExecutor.AbortPolicy());
+        MeterRegistry meterRegistry = meterRegistries.getIfAvailable();
+        if (meterRegistry != null) {
+            Gauge.builder("paimon.gateway.query.dispatch.executor.active", executor, ThreadPoolExecutor::getActiveCount)
+                    .description("Active initial query dispatch workers")
+                    .register(meterRegistry);
+            Gauge.builder("paimon.gateway.query.dispatch.executor.queue.size", executor,
+                            value -> value.getQueue().size())
+                    .description("Queued initial query dispatch tasks")
+                    .register(meterRegistry);
+            Gauge.builder("paimon.gateway.query.dispatch.executor.queue.remaining", executor,
+                            value -> value.getQueue().remainingCapacity())
+                    .description("Remaining initial query dispatch queue capacity")
+                    .register(meterRegistry);
+        }
+        return executor;
+    }
+
     @Bean(name = "pekkoResultExecutor", destroyMethod = "destroy")
     @ConditionalOnProperty(name = "pekko.enabled", havingValue = "true")
     ExecutorService pekkoResultExecutor() {
         AtomicInteger sequence = new AtomicInteger();
-        return new ManagedPekkoExecutor(
+        return new ManagedGatewayExecutor(
                 8,
                 8,
                 0,
@@ -141,7 +176,7 @@ public class GatewayRuntimeConfiguration {
     @ConditionalOnProperty(name = "pekko.enabled", havingValue = "true")
     ExecutorService pekkoAbortExecutor() {
         AtomicInteger sequence = new AtomicInteger();
-        return new ManagedPekkoExecutor(
+        return new ManagedGatewayExecutor(
                 8, 8, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(64),
                 runnable -> {
                     Thread thread = new Thread(runnable, "pekko-gateway-abort-"
@@ -156,7 +191,7 @@ public class GatewayRuntimeConfiguration {
     @ConditionalOnProperty(name = "pekko.enabled", havingValue = "true")
     ExecutorService pekkoEventExecutor() {
         AtomicInteger sequence = new AtomicInteger();
-        return new ManagedPekkoExecutor(
+        return new ManagedGatewayExecutor(
                 4, 4, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(32),
                 runnable -> {
                     Thread thread = new Thread(runnable, "pekko-gateway-event-"
@@ -224,7 +259,7 @@ public class GatewayRuntimeConfiguration {
     @ConditionalOnProperty(name = "pekko.enabled", havingValue = "true")
     ExecutorService pekkoRecoveryExecutor() {
         AtomicInteger sequence = new AtomicInteger();
-        return new ManagedPekkoExecutor(
+        return new ManagedGatewayExecutor(
                 4, 4, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(32),
                 runnable -> {
                     Thread thread = new Thread(runnable, "pekko-gateway-recovery-worker-"
@@ -256,6 +291,7 @@ public class GatewayRuntimeConfiguration {
             @Value("${pekko-query.service-token:}") String serviceToken,
             @Value("${pekko-query.timeout:30s}") Duration timeout,
             @Value("${runtime-descriptor.max-rows:1000}") int previewDefaultMaxRows,
+            @Value("${pekko-query.max-result-bytes:2097152}") long maxResultBytes,
             PekkoResultPublisher publisher,
             QueryExecutionEventService events,
             QueryJobStore store,
@@ -280,7 +316,7 @@ public class GatewayRuntimeConfiguration {
                 baseUri,
                 serviceToken,
                 timeout,
-                new PekkoQueryProtocol(previewDefaultMaxRows, timeout),
+                new PekkoQueryProtocol(previewDefaultMaxRows, timeout, maxResultBytes),
                 publisher,
                 events,
                 store,
@@ -411,10 +447,18 @@ public class GatewayRuntimeConfiguration {
             RuntimeDescriptorSettings descriptorSettings,
             ResultAccessService resultAccess,
             QueryAuditService audit,
-            QueryExecutionEventService executionEvents) {
+            QueryExecutionEventService executionEvents,
+            QueryDispatchMetrics dispatchMetrics,
+            @Qualifier("queryDispatchExecutor") ExecutorService dispatchExecutor) {
         return new QuerySubmissionService(
                 store, executionRouter, resultPaths, jobTokens, clock, descriptorSettings, resultAccess, audit,
-                executionEvents);
+                executionEvents, dispatchExecutor, dispatchMetrics);
+    }
+
+    @Bean
+    QueryDispatchMetrics queryDispatchMetrics(ObjectProvider<MeterRegistry> meterRegistries) {
+        MeterRegistry meterRegistry = meterRegistries.getIfAvailable();
+        return meterRegistry == null ? QueryDispatchMetrics.noop() : new QueryDispatchMetrics(meterRegistry);
     }
 
     @Bean
@@ -439,9 +483,9 @@ public class GatewayRuntimeConfiguration {
         return new QueryLifecycleService(submissions, cleanup, resultAccess, audit);
     }
 
-    static final class ManagedPekkoExecutor extends ThreadPoolExecutor {
+    static final class ManagedGatewayExecutor extends ThreadPoolExecutor {
 
-        private ManagedPekkoExecutor(
+        private ManagedGatewayExecutor(
                 int corePoolSize,
                 int maximumPoolSize,
                 long keepAliveTime,

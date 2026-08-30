@@ -19,13 +19,13 @@ class PekkoQueryProtocolTest {
     private static final UUID QUERY_ID = UUID.fromString("123e4567-e89b-12d3-a456-426614174000");
 
     @Test
-    void encodesExactVersionOneFieldOrderEscapingAndNullSnapshot() {
-        PekkoQueryProtocol protocol = new PekkoQueryProtocol(100, Duration.ofSeconds(30));
+    void encodesExactVersionTwoFieldOrderEscapingNullSnapshotAndResultBudget() {
+        PekkoQueryProtocol protocol = new PekkoQueryProtocol(100, Duration.ofSeconds(30), 2_097_152L);
         QueryJob job = job("SELECT \"quoted\"\nFROM orders WHERE path = '\\tmp'", null);
 
         String json = protocol.encode(job);
 
-        assertThat(json).isEqualTo("{\"protocolVersion\":\"1\","
+        assertThat(json).isEqualTo("{\"protocolVersion\":\"2\","
                 + "\"queryId\":\"123e4567-e89b-12d3-a456-426614174000\","
                 + "\"attempt\":1,"
                 + "\"tenantId\":\"tenant-a\","
@@ -34,13 +34,13 @@ class PekkoQueryProtocolTest {
                 + "\"sql\":\"SELECT \\\"quoted\\\"\\nFROM orders WHERE path = '\\\\tmp'\","
                 + "\"snapshot\":null,"
                 + "\"limits\":{\"maxRows\":100,\"timeoutMillis\":30000,"
-                + "\"maxSplits\":256,\"parallelism\":4}}" );
+                + "\"maxSplits\":256,\"parallelism\":4,\"maxResultBytes\":2097152}}" );
         assertThat(json).doesNotContain("job-token", "service-token", "result", "file:");
     }
 
     @Test
     void usesThePersistedJobOverrideForMaxRowsWithoutBroadeningTheRequest() {
-        PekkoQueryProtocol protocol = new PekkoQueryProtocol(100, Duration.ofMillis(1_234));
+        PekkoQueryProtocol protocol = new PekkoQueryProtocol(100, Duration.ofMillis(1_234), 2_097_152L);
 
         String json = protocol.encode(job("SELECT id FROM orders", 17));
 
@@ -50,7 +50,7 @@ class PekkoQueryProtocolTest {
 
     @Test
     void parsesOnlyABoundedTypedErrorDocument() {
-        PekkoQueryProtocol protocol = new PekkoQueryProtocol(100, Duration.ofSeconds(30));
+        PekkoQueryProtocol protocol = new PekkoQueryProtocol(100, Duration.ofSeconds(30), 2_097_152L);
         byte[] typed = "{\"code\":\"TIMEOUT\",\"message\":\"Query timed out\","
                 .concat("\"correlationId\":\"correlation-a\"}")
                 .getBytes(StandardCharsets.UTF_8);
@@ -67,12 +67,15 @@ class PekkoQueryProtocolTest {
 
     @Test
     void rejectsInvalidConfiguredLimitsBeforeEncoding() {
-        assertThatThrownBy(() -> new PekkoQueryProtocol(0, Duration.ofSeconds(30)))
+        assertThatThrownBy(() -> new PekkoQueryProtocol(0, Duration.ofSeconds(30), 2_097_152L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("previewDefaultMaxRows must be positive");
-        assertThatThrownBy(() -> new PekkoQueryProtocol(100, Duration.ZERO))
+        assertThatThrownBy(() -> new PekkoQueryProtocol(100, Duration.ZERO, 2_097_152L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("timeout must be positive and representable in milliseconds");
+        assertThatThrownBy(() -> new PekkoQueryProtocol(100, Duration.ofSeconds(30), 0))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("maxResultBytes must be positive");
     }
 
     private static QueryJob job(String sql, Integer maxRowsOverride) {

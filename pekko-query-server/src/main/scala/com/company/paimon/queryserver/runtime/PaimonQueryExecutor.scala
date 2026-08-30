@@ -70,7 +70,8 @@ final class PaimonQueryExecutor private[runtime] (
     val entity = controlledRows
       .map(project(_, scan.outputIndexes))
       .take(query.limit.toLong + 1L)
-      .via(new PreviewJsonEncoder(columns, types, query.limit))
+      .via(new PreviewJsonEncoder(
+        columns, types, query.limit, maxResultBytes = request.limits.maxResultBytes))
       .completionTimeout(request.limits.timeoutMillis.millis)
     QueryHandle(entity, () => control.cancel())
   }

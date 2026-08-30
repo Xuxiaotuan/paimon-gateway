@@ -71,9 +71,9 @@ query() {
   local sql="$2"
   local request
   request="$(jq -nc --arg queryId "$query_id" --arg sql "$sql" '{
-    protocolVersion:"1", queryId:$queryId, attempt:1, tenantId:"task-10-e2e",
+    protocolVersion:"2", queryId:$queryId, attempt:1, tenantId:"task-10-e2e",
     catalog:"local", database:"default", sql:$sql, snapshot:null,
-    limits:{maxRows:1000,timeoutMillis:30000,maxSplits:256,parallelism:4}
+    limits:{maxRows:1000,timeoutMillis:30000,maxSplits:256,parallelism:4,maxResultBytes:2097152}
   }')"
   docker exec "$query_container" curl --silent --show-error --fail --max-time 40 \
     -H 'Authorization: Bearer task-10-compose-test-token' \

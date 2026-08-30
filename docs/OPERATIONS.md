@@ -22,7 +22,21 @@ kubectl -n paimon-gateway logs deployment/gravitino --since=15m
 - PostgreSQL：`pg_isready`；
 - Flink：`FlinkDeployment/FlinkSessionJob.status`、JobManager/TaskManager Pod 和日志。
 
-Actuator 当前只暴露 `health,info`，没有承诺 Prometheus metrics endpoint。需要指标时应先设计认证、网络和数据基数，再显式增加依赖/配置；不要直接暴露全部 Actuator endpoint。
+Actuator 暴露 `health,info,metrics`，但没有引入或承诺 Prometheus endpoint。`/actuator/metrics` 只供 Gateway 集群内 Service 或 `kubectl port-forward` 排障，Web/Nginx 不代理该路径；不要把它加入公网 Ingress。查询投递只使用固定 `outcome` 标签，不记录 SQL、queryId、租户或用户：
+
+- `paimon.gateway.query.dispatch.enqueue`：`queued | rejected`；
+- `paimon.gateway.query.dispatch.execution`：`dispatched | skipped | failed`；
+- `paimon.gateway.query.dispatch.executor.active`；
+- `paimon.gateway.query.dispatch.executor.queue.size`；
+- `paimon.gateway.query.dispatch.executor.queue.remaining`。
+
+例如：
+
+```bash
+kubectl -n paimon-gateway port-forward deployment/gateway-api 18081:8080
+curl -fsS http://127.0.0.1:18081/actuator/metrics/paimon.gateway.query.dispatch.enqueue
+curl -fsS http://127.0.0.1:18081/actuator/metrics/paimon.gateway.query.dispatch.executor.queue.size
+```
 
 ## 查询状态与恢复
 

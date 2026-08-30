@@ -72,6 +72,22 @@ class PaimonQueryExecutorSpec extends AnyWordSpec with Matchers with Eventually 
       fixture.nextCalls.get() should be <= 4
     }
 
+    "stop encoding when the request result-byte budget is exhausted" in {
+      val fixture = ReadersFixture(Vector(Vector(
+        GenericRow.of(BinaryString.fromString("x" * 200)))), DataTypes.ROW(
+        DataTypes.FIELD(0, "value", DataTypes.STRING())))
+      val query = physical(
+        limit = 1,
+        outputFields = Vector(OutputField("value", DataTypes.STRING(), sourceIndex = 0)))
+
+      val failure = intercept[EngineExecutionException] {
+        entityBody(execute(query, fixture.scan, request(maxRows = 1, maxResultBytes = 64)).entity)
+      }
+
+      failure.error shouldBe EngineError.scanLimitExceeded("Preview result exceeds configured byte limit")
+      eventually(fixture.readerCloses.get() shouldBe 1)
+    }
+
     "close active readers when the completion timeout fails a slow consumer" in {
       val fixture = ReadersFixture(Vector(Vector.tabulate(20)(index => GenericRow.of(Int.box(index)))))
       val handle = execute(physical(limit = 20), fixture.scan, request(maxRows = 20, timeoutMillis = 150))
@@ -388,9 +404,10 @@ class PaimonQueryExecutorSpec extends AnyWordSpec with Matchers with Eventually 
       maxRows: Int = 1000,
       timeoutMillis: Long = 3000L,
       identity: QueryIdentity = QueryIdentity(UUID.randomUUID(), 1),
-      tenantId: String = "tenant-a"): QueryRequest =
+      tenantId: String = "tenant-a",
+      maxResultBytes: Long = 2097152L): QueryRequest =
     QueryRequest(
-      protocolVersion = "1",
+      protocolVersion = "2",
       queryId = identity.queryId,
       attempt = identity.attempt,
       tenantId = tenantId,
@@ -398,7 +415,8 @@ class PaimonQueryExecutorSpec extends AnyWordSpec with Matchers with Eventually 
       database = "default",
       sql = "select id from records",
       snapshot = None,
-      limits = QueryLimits(maxRows, timeoutMillis, maxSplits = 256, parallelism = 2))
+      limits = QueryLimits(
+        maxRows, timeoutMillis, maxSplits = 256, parallelism = 2, maxResultBytes = maxResultBytes))
 
   private def deleteRecursively(root: Path): Unit = {
     if (Files.exists(root)) {

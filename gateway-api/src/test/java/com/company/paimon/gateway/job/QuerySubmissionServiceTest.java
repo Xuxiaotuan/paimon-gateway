@@ -11,22 +11,27 @@ import org.junit.jupiter.api.io.TempDir;
 import org.flywaydb.core.Flyway;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.ZoneId;
 import java.net.URI;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import com.company.paimon.gateway.result.JdbcQueryResultRepository;
 import com.company.paimon.gateway.result.ResultAccessService;
@@ -79,6 +84,72 @@ class QuerySubmissionServiceTest {
         assertThat(job.executionBackend()).isEqualTo(ExecutionBackend.PEKKO);
         assertThat(pekkoBackend.submitted).containsExactly(job);
         assertThat(flinkBackend.submitted).isEmpty();
+    }
+
+    @Test
+    void acceptedSubmissionQueuesDispatchWithoutWaitingForTheBackend() {
+        RecordingExecutionBackend backend = new RecordingExecutionBackend(ExecutionBackend.FLINK);
+        QueuedExecutor dispatchExecutor = new QueuedExecutor();
+        QuerySubmissionService asynchronous = new QuerySubmissionService(
+                new InMemoryQueryJobTransitionStore(),
+                new QueryExecutionRouter(ExecutionBackend.FLINK, Map.of(ExecutionBackend.FLINK, backend)),
+                new ResultPathFactory(URI.create("file:///shared/results/")),
+                new JobTokenService("test-signing-secret"),
+                Clock.fixed(Instant.parse("2026-08-15T03:00:00Z"), ZoneOffset.UTC),
+                dispatchExecutor);
+
+        QueryJob accepted = asynchronous.submit(submission("async-dispatch"));
+
+        assertThat(accepted.status()).isEqualTo(QueryStatus.SUBMITTED);
+        assertThat(backend.submitted).isEmpty();
+        assertThat(dispatchExecutor.pending()).isEqualTo(1);
+
+        dispatchExecutor.runNext();
+
+        assertThat(backend.submitted).containsExactly(accepted);
+    }
+
+    @Test
+    void asynchronousDispatchRecordsLowCardinalityMetrics() {
+        RecordingExecutionBackend backend = new RecordingExecutionBackend(ExecutionBackend.FLINK);
+        QueuedExecutor dispatchExecutor = new QueuedExecutor();
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        QuerySubmissionService asynchronous = new QuerySubmissionService(
+                new InMemoryQueryJobTransitionStore(),
+                new QueryExecutionRouter(ExecutionBackend.FLINK, Map.of(ExecutionBackend.FLINK, backend)),
+                new ResultPathFactory(URI.create("file:///shared/results/")),
+                new JobTokenService("test-signing-secret"),
+                Clock.fixed(Instant.parse("2026-08-15T03:00:00Z"), ZoneOffset.UTC),
+                dispatchExecutor,
+                new QueryDispatchMetrics(registry));
+
+        asynchronous.submit(submission("async-dispatch-metrics"));
+
+        assertThat(registry.counter(
+                "paimon.gateway.query.dispatch.enqueue", "outcome", "queued").count()).isEqualTo(1);
+        dispatchExecutor.runNext();
+        assertThat(registry.counter(
+                "paimon.gateway.query.dispatch.execution", "outcome", "dispatched").count()).isEqualTo(1);
+    }
+
+    @Test
+    void rejectedDispatchIsObservableAndRemainsRecoverable() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        QuerySubmissionService asynchronous = new QuerySubmissionService(
+                new InMemoryQueryJobTransitionStore(),
+                new QueryExecutionRouter(ExecutionBackend.FLINK, Map.of(
+                        ExecutionBackend.FLINK, new RecordingExecutionBackend(ExecutionBackend.FLINK))),
+                new ResultPathFactory(URI.create("file:///shared/results/")),
+                new JobTokenService("test-signing-secret"),
+                Clock.fixed(Instant.parse("2026-08-15T03:00:00Z"), ZoneOffset.UTC),
+                command -> { throw new RejectedExecutionException("queue full"); },
+                new QueryDispatchMetrics(registry));
+
+        QueryJob accepted = asynchronous.submit(submission("rejected-dispatch-metrics"));
+
+        assertThat(accepted.status()).isEqualTo(QueryStatus.SUBMITTED);
+        assertThat(registry.counter(
+                "paimon.gateway.query.dispatch.enqueue", "outcome", "rejected").count()).isEqualTo(1);
     }
 
     @Test
@@ -635,6 +706,23 @@ class QuerySubmissionServiceTest {
 
         @Override
         public void cancel(QueryJob job) {
+        }
+    }
+
+    private static final class QueuedExecutor implements Executor {
+        private final Queue<Runnable> tasks = new ArrayDeque<>();
+
+        @Override
+        public void execute(Runnable command) {
+            tasks.add(command);
+        }
+
+        private int pending() {
+            return tasks.size();
+        }
+
+        private void runNext() {
+            tasks.remove().run();
         }
     }
 

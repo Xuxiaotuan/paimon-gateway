@@ -446,7 +446,7 @@ class QueryServiceIT extends AnyWordSpec with Matchers with BeforeAndAfterAll wi
       queryId: UUID = UUID.randomUUID(),
       limits: QueryLimits = QueryLimits(1000, 30000, 256, 2)): QueryRequest =
     QueryRequest(
-      protocolVersion = "1",
+      protocolVersion = "2",
       queryId = queryId,
       attempt = 1,
       tenantId = tenantId,

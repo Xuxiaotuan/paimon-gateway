@@ -209,7 +209,7 @@ SQL 审计只保存 SHA-256 与最长 256 字符的规范化摘要，不应视�
 - `POST /internal/v1/queries`，Header `Authorization: Bearer <service-token>`
 - `DELETE /internal/v1/queries/{queryId}/attempts/{attempt}`，同一 Bearer token
 
-POST 协议版本固定为 `"1"`，内部 attempt 从 1 开始；Gateway 公共/持久化 attempt 仍从 0 开始。成功返回 chunked JSON：
+POST body 协议版本固定为 `"2"`（端点路径仍为 `/internal/v1/queries`），内部 attempt 从 1 开始；Gateway 公共/持久化 attempt 仍从 0 开始。v2 的 `limits` 必须携带 `maxRows`、`timeoutMillis`、`maxSplits`、`parallelism` 和 `maxResultBytes`。PQS 在编码响应时执行行数、超时和结果字节限制，成功返回 chunked JSON：
 
 ```json
 {"columns":["id","name"],"types":["INT NOT NULL","STRING"],"rows":[[2,"beta"]],"truncated":false}

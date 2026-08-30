@@ -76,6 +76,7 @@ class PekkoGatewayConfigurationTest {
 
     @Test
     void flinkFallbackStartsWithoutAPekkoTokenOrPekkoBeans() {
+        AtomicReference<ExecutorService> dispatchExecutor = new AtomicReference<>();
         context.run(started -> {
             assertThat(started).hasNotFailed();
             assertThat(started).doesNotHaveBean(PekkoQueryExecutionBackend.class);
@@ -86,7 +87,10 @@ class PekkoGatewayConfigurationTest {
             assertThat(started.getBean(QueryExecutionRouter.class).backendForIntent("PREVIEW"))
                     .isEqualTo(ExecutionBackend.FLINK);
             assertThat(started.getBeansOfType(QueryExecutionBackend.class)).hasSize(1);
+            dispatchExecutor.set(started.getBean("queryDispatchExecutor", ExecutorService.class));
+            assertPool(dispatchExecutor.get(), 4, 256);
         });
+        assertStopped(dispatchExecutor.get());
     }
 
     @Test

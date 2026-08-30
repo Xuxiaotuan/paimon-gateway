@@ -593,7 +593,7 @@ class PredicateCompilerSpec extends AnyWordSpec with Matchers with OptionValues 
 
   private def planned(condition: String): PhysicalQuery = {
     val request = QueryRequest(
-      protocolVersion = "1",
+      protocolVersion = "2",
       queryId = UUID.fromString("00000000-0000-0000-0000-000000000005"),
       attempt = 1,
       tenantId = "tenant-a",

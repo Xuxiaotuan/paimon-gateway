@@ -18,6 +18,7 @@ class ServerSettingsSpec extends AnyWordSpec with Matchers {
           max-splits = 20
           max-parallelism = 2
           max-active-queries = 3
+          max-result-bytes = 4096
         }
       """))
 
@@ -30,6 +31,7 @@ class ServerSettingsSpec extends AnyWordSpec with Matchers {
       settings.maxSplits shouldBe 20
       settings.maxParallelism shouldBe 2
       settings.maxActiveQueries shouldBe 3
+      settings.maxResultBytes shouldBe 4096L
       settings.e2eReadHook.enabled shouldBe false
     }
 
@@ -45,6 +47,7 @@ class ServerSettingsSpec extends AnyWordSpec with Matchers {
           max-splits = 256
           max-parallelism = 4
           max-active-queries = 4
+          max-result-bytes = 2097152
         }
       """)
 
@@ -63,6 +66,7 @@ class ServerSettingsSpec extends AnyWordSpec with Matchers {
           max-splits = 256
           max-parallelism = 4
           max-active-queries = 4
+          max-result-bytes = 2097152
         }
       """)
 
@@ -104,6 +108,7 @@ class ServerSettingsSpec extends AnyWordSpec with Matchers {
       max-splits = 256
       max-parallelism = 4
       max-active-queries = 4
+      max-result-bytes = 2097152
       catalogs.local {
         metastore = "filesystem"
         warehouse = "$warehouse"

@@ -13,12 +13,14 @@ final class PreviewJsonEncoder(
     columns: Vector[String],
     types: Vector[String],
     maxRows: Int,
-    maxChunkBytes: Int = 8192)
+    maxChunkBytes: Int = 8192,
+    maxResultBytes: Long = Long.MaxValue)
     extends GraphStage[FlowShape[Vector[Any], ByteString]] {
   require(columns != null, "columns must be present")
   require(types != null, "types must be present")
   require(maxRows >= 0, "maxRows must not be negative")
   require(maxChunkBytes >= 4, "maxChunkBytes must be at least four")
+  require(maxResultBytes > 0, "maxResultBytes must be positive")
 
   private val inlet = Inlet[Vector[Any]]("PreviewJsonEncoder.in")
   private val outlet = Outlet[ByteString]("PreviewJsonEncoder.out")
@@ -34,6 +36,7 @@ final class PreviewJsonEncoder(
     private var emittedRows = 0
     private var upstreamFinished = false
     private var finishing = false
+    private var emittedBytes = 0L
 
     setHandler(inlet, new InHandler {
       override def onPush(): Unit = {
@@ -61,13 +64,23 @@ final class PreviewJsonEncoder(
     })
 
     private def advance(): Unit = {
-      if (chunks.hasNext) push(outlet, chunks.next())
+      if (chunks.hasNext) pushWithinBudget(chunks.next())
       else if (finishing) completeStage()
       else if (upstreamFinished) {
         chunks = utf8Chunks(suffix(truncated = false))
         finishing = true
         advance()
       } else if (!hasBeenPulled(inlet)) pull(inlet)
+    }
+
+    private def pushWithinBudget(chunk: ByteString): Unit = {
+      if (chunk.length > maxResultBytes - emittedBytes) {
+        failStage(new EngineExecutionException(
+          EngineError.scanLimitExceeded("Preview result exceeds configured byte limit")))
+      } else {
+        emittedBytes += chunk.length
+        push(outlet, chunk)
+      }
     }
   }
 

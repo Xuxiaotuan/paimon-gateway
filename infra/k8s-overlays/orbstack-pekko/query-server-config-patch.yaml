@@ -17,6 +17,7 @@ data:
       max-splits = 256
       max-parallelism = 4
       max-active-queries = 4
+      max-result-bytes = 2097152
       e2e-read-hook {
         enabled = true
         confirmation = "task-10-e2e-slow-read-only"

@@ -23,8 +23,13 @@ public final class PekkoQueryProtocol {
 
     private final int previewDefaultMaxRows;
     private final long timeoutMillis;
+    private final long maxResultBytes;
 
     public PekkoQueryProtocol(int previewDefaultMaxRows, Duration timeout) {
+        this(previewDefaultMaxRows, timeout, 2_097_152L);
+    }
+
+    public PekkoQueryProtocol(int previewDefaultMaxRows, Duration timeout, long maxResultBytes) {
         if (previewDefaultMaxRows <= 0) {
             throw new IllegalArgumentException("previewDefaultMaxRows must be positive");
         }
@@ -39,12 +44,16 @@ public final class PekkoQueryProtocol {
         if (timeout.isNegative() || timeout.isZero() || timeoutMillis <= 0) {
             throw new IllegalArgumentException("timeout must be positive and representable in milliseconds");
         }
+        if (maxResultBytes <= 0) {
+            throw new IllegalArgumentException("maxResultBytes must be positive");
+        }
+        this.maxResultBytes = maxResultBytes;
     }
 
     public String encode(QueryJob job) {
         Objects.requireNonNull(job, "job");
         QueryRequest request = new QueryRequest(
-                "1",
+                "2",
                 job.queryId(),
                 wireAttempt(job),
                 job.tenantId(),
@@ -56,7 +65,8 @@ public final class PekkoQueryProtocol {
                         job.maxRowsOverride() == null ? previewDefaultMaxRows : job.maxRowsOverride(),
                         timeoutMillis,
                         MAX_SPLITS,
-                        PARALLELISM));
+                        PARALLELISM,
+                        maxResultBytes));
         try {
             return JSON.writeValueAsString(request);
         } catch (JsonProcessingException failure) {
@@ -103,8 +113,9 @@ public final class PekkoQueryProtocol {
             QueryLimits limits) {
     }
 
-    @JsonPropertyOrder({"maxRows", "timeoutMillis", "maxSplits", "parallelism"})
-    public record QueryLimits(int maxRows, long timeoutMillis, int maxSplits, int parallelism) {
+    @JsonPropertyOrder({"maxRows", "timeoutMillis", "maxSplits", "parallelism", "maxResultBytes"})
+    public record QueryLimits(
+            int maxRows, long timeoutMillis, int maxSplits, int parallelism, long maxResultBytes) {
     }
 
     @JsonPropertyOrder({"code", "message", "correlationId"})

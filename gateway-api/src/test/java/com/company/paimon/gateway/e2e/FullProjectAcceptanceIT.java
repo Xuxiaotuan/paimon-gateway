@@ -43,6 +43,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
@@ -209,7 +210,7 @@ class FullProjectAcceptanceIT {
                 .andReturn();
         UUID queryId = UUID.fromString(json(pendingResult).path("queryId").asText());
         assertPersistedBackend(queryId, "FLINK");
-        RuntimeDescriptor descriptor = descriptor(queryId, flink.submission(queryId).jobToken());
+        RuntimeDescriptor descriptor = descriptor(queryId, flink.awaitSubmission(queryId).jobToken());
         Path output = writeResult(descriptor.resultPath(), "data.json", """
                 {"columns":["snapshot_id"],"types":["BIGINT"],"rows":[[7]],"truncated":false}
                 """);
@@ -229,7 +230,7 @@ class FullProjectAcceptanceIT {
                 .andExpect(jsonPath("$.status").value("SUBMITTED"))
                 .andExpect(jsonPath("$.downloadable").value(false));
 
-        RuntimeDescriptor descriptor = descriptor(queryId, flink.submission(queryId).jobToken());
+        RuntimeDescriptor descriptor = descriptor(queryId, flink.awaitSubmission(queryId).jobToken());
         Path output = writeResult(descriptor.resultPath(), "data.json", """
                 {"columns":["id"],"types":["BIGINT"],"rows":[[1]],"truncated":false}
                 """);
@@ -319,7 +320,7 @@ class FullProjectAcceptanceIT {
     }
 
     private Path createPendingOutput(UUID queryId) throws Exception {
-        Path prefix = Path.of(URI.create(flink.submission(queryId).resultPath()));
+        Path prefix = Path.of(URI.create(flink.awaitSubmission(queryId).resultPath()));
         Files.createDirectories(prefix);
         Files.writeString(prefix.resolve("partial.tmp"), "partial");
         return prefix;
@@ -450,6 +451,7 @@ class FullProjectAcceptanceIT {
         @Override
         public synchronized void submit(QueryJob job, String resultPath, String jobToken) {
             submissions.put(job.queryId(), new Submission(resultPath, jobToken));
+            notifyAll();
         }
 
         @Override
@@ -461,8 +463,16 @@ class FullProjectAcceptanceIT {
             }
         }
 
-        synchronized Submission submission(UUID queryId) {
-            Submission submission = submissions.get(queryId);
+        synchronized Submission awaitSubmission(UUID queryId) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            Submission submission;
+            while ((submission = submissions.get(queryId)) == null) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    break;
+                }
+                TimeUnit.NANOSECONDS.timedWait(this, remaining);
+            }
             if (submission == null) {
                 throw new AssertionError("Missing Flink submission for " + queryId);
             }

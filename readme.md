@@ -63,7 +63,9 @@ sequenceDiagram
     U->>W: 输入 SQL，点击 Preview
     W->>G: POST /api/queries + SQL + JWT + Idempotency-Key
     G->>G: 鉴权、SQL 分析/重写、策略与行数校验
-    G->>DB: 创建 QueryJob 和策略快照
+    G->>DB: 事务创建 QueryJob、策略快照和 Dispatch Outbox
+    G-->>W: 202 Accepted + queryId
+    G->>G: 有界后台执行器领取 Outbox
     G->>Q: POST /internal/v1/queries + service token + limits
     Q->>Q: Calcite 解析并生成只读物理计划
     Q->>P: 固定快照，规划投影/谓词/Splits
@@ -99,7 +101,9 @@ sequenceDiagram
 
 当前 Pekko 路径是受限的单表只读查询引擎，主要支持直接字段投影、`WHERE` 和字面量 `LIMIT`；JOIN、子查询、集合运算、`ORDER BY` 和 `OFFSET` 不属于当前支持范围。Export 和运行态元数据仍走 Flink。
 
-Preview 可通过 `gateway.execution.preview-backend=pekko` 且 `pekko.enabled=true` 走 Pekko；运行态元数据和 Export 始终走 Flink。两个开关语义独立：前者只选择新 PREVIEW，后者保留 PEKKO backend、取消、DB-time owner lease 和恢复。回滚先设 `preview-backend=flink, pekko.enabled=true` 让历史 PEKKO 收敛，活动数为 0 后才设 `pekko.enabled=false` 并下线 PQS/token；禁用时若数据库仍有活动 PEKKO，Gateway 会 fail-fast。Pekko 不挂结果目录，Gateway 只在完整流通过 JSON/字节校验后发布 `data.json`。浏览器不能访问 `/internal/**`。
+Preview 可通过 `gateway.execution.preview-backend=pekko` 且 `pekko.enabled=true` 走 Pekko；运行态元数据和 Export 始终走 Flink。两个开关语义独立：前者只选择新 PREVIEW，后者保留 PEKKO backend、取消、DB-time owner lease 和恢复。回滚先设 `preview-backend=flink, pekko.enabled=true` 让历史 PEKKO 收敛，活动数为 0 后才设 `pekko.enabled=false` 并下线 PQS/token；禁用时若数据库仍有活动 PEKKO，Gateway 会 fail-fast。
+
+公共提交接口在 QueryJob、策略快照和 Dispatch Outbox 同一事务持久化后立即返回 `202 Accepted`，由有界后台执行器异步调用 PQS；进程异常或瞬时投递失败时，周期性 Outbox 恢复器继续领取并重试。PQS 在 JSON 编码阶段执行 `maxResultBytes` 源端限制，Gateway 还会用相同上限校验完整响应流；只有全部 JSON 和字节校验通过后才原子发布 `data.json`。Pekko 不挂结果目录，浏览器也不能访问 `/internal/**`。
 
 ### 架构分层
 

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { inject, onBeforeUnmount, onMounted, ref } from 'vue'
+import { inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { routeLocationKey } from 'vue-router'
+import SqlCodeEditor from '../components/SqlCodeEditor.vue'
 import { ApiRequestError } from '../services/http'
 import { createMetadataClient, type GridData, type MetadataItem } from '../services/metadata'
 import {
@@ -18,6 +19,8 @@ const queries = createQueryClient(auth.authenticatedFetch, auth.authenticatedFet
 const metadataController = new AbortController()
 const catalogs = ref<MetadataItem[]>([])
 const schemas = ref<MetadataItem[]>([])
+const tables = ref<MetadataItem[]>([])
+const loadingTables = ref(false)
 const selectedCatalog = ref('')
 const selectedSchema = ref('')
 const sql = ref('')
@@ -31,6 +34,7 @@ const errorMessage = ref('')
 const notice = ref('')
 const preview = ref<GridData | null>(null)
 let schemaController: AbortController | null = null
+let tableController: AbortController | null = null
 let queryController: AbortController | null = null
 let queryGeneration = 0
 const pendingObjectUrls = new Map<string, number | null>()
@@ -73,7 +77,9 @@ async function loadCatalogs() {
 
 async function loadSchemas() {
   schemaController?.abort()
+  tableController?.abort()
   schemas.value = []
+  tables.value = []
   selectedSchema.value = ''
   if (!selectedCatalog.value) return
   const controller = new AbortController()
@@ -83,6 +89,34 @@ async function loadSchemas() {
     schemas.value = await metadata.schemas(selectedCatalog.value, controller.signal)
   } catch (error) {
     if (!controller.signal.aborted) metadataError.value = visibleError(error, 'Schema 加载失败')
+  }
+}
+
+async function loadTables() {
+  tableController?.abort()
+  tables.value = []
+  if (!selectedCatalog.value || !selectedSchema.value) return
+  const controller = new AbortController()
+  tableController = controller
+  loadingTables.value = true
+  try {
+    tables.value = await metadata.tables(selectedCatalog.value, selectedSchema.value, controller.signal)
+  } catch {
+    if (!controller.signal.aborted) tables.value = []
+  } finally {
+    if (!controller.signal.aborted) loadingTables.value = false
+  }
+}
+
+watch(selectedSchema, () => {
+  void loadTables()
+})
+
+function useTableTemplate(tableName: string, template: 'select' | 'count') {
+  if (template === 'count') {
+    sql.value = `SELECT COUNT(*) AS total_rows\nFROM ${tableName}`
+  } else {
+    sql.value = `SELECT *\nFROM ${tableName}\nLIMIT 100`
   }
 }
 
@@ -241,6 +275,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   metadataController.abort()
   schemaController?.abort()
+  tableController?.abort()
   queryGeneration += 1
   queryController?.abort()
   for (const objectUrl of [...pendingObjectUrls.keys()]) revokeObjectUrl(objectUrl)
@@ -249,228 +284,408 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="workbench-page">
-    <header class="page-heading">
-      <div>
-        <p class="eyebrow">QUERY WORKBENCH</p>
+    <header class="compact-header">
+      <div class="header-left">
         <h1>SQL 工作台</h1>
+        <span class="header-sub">Pekko 原生引擎 · 支持 GROUP BY / ORDER BY / Time-Travel</span>
       </div>
-      <p>选择数据上下文，编写 SQL，并在同一工作区判断状态与结果。</p>
+      <div class="header-right">
+        <span class="kbd-hint">⌘ + Enter 快速预览</span>
+      </div>
     </header>
 
-    <div class="query-workspace">
-      <section class="context-card" aria-label="查询上下文">
-        <div class="context-heading">
-          <div><span aria-hidden="true">01</span><h2>查询上下文</h2></div>
-          <p>Preview 与 Export 受服务端策略、权限及行数上限约束。</p>
+    <div class="workbench-grid">
+      <aside class="table-explorer" aria-label="当前 Schema 表列表">
+        <div class="explorer-head">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="18" height="18" rx="2" /><line x1="3" y1="9" x2="21" y2="9" /><line x1="9" y1="21" x2="9" y2="9" />
+          </svg>
+          <span>数据表</span>
+          <span v-if="tables.length > 0" class="count-pill">{{ tables.length }}</span>
         </div>
-        <div class="selectors">
-          <label>
+
+        <div class="explorer-body">
+          <p v-if="!selectedCatalog || !selectedSchema" class="explorer-hint">请先在右侧选择 Catalog 与 Schema</p>
+          <p v-else-if="loadingTables" class="explorer-hint">加载表列表…</p>
+          <p v-else-if="tables.length === 0" class="explorer-hint">当前 Schema 暂无已授权表</p>
+          <ul v-else class="explorer-list">
+            <li v-for="tbl in tables" :key="tbl.name" class="explorer-item">
+              <button
+                type="button"
+                class="explorer-table-btn"
+                :title="`填入 SELECT * FROM ${tbl.name} LIMIT 100`"
+                @click="useTableTemplate(tbl.name, 'select')"
+              >
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M12 3v18M3 9h18M3 15h18" /><rect x="3" y="3" width="18" height="18" rx="2" />
+                </svg>
+                <span>{{ tbl.name }}</span>
+              </button>
+              <button
+                type="button"
+                class="mini-count-btn"
+                :title="`统计 ${tbl.name} 总行数`"
+                @click="useTableTemplate(tbl.name, 'count')"
+              >
+                COUNT
+              </button>
+            </li>
+          </ul>
+        </div>
+      </aside>
+
+      <div class="workbench-main">
+        <section class="context-bar" aria-label="查询上下文">
+          <label class="ctx-field">
             <span>Catalog</span>
             <select v-model="selectedCatalog" @change="loadSchemas">
               <option value="">请选择 Catalog</option>
               <option v-for="catalog in catalogs" :key="catalog.name" :value="catalog.name">{{ catalog.name }}</option>
             </select>
           </label>
-          <label>
+          <label class="ctx-field">
             <span>Schema</span>
             <select v-model="selectedSchema" :disabled="!selectedCatalog">
               <option value="">请选择 Schema</option>
               <option v-for="schema in schemas" :key="schema.name" :value="schema.name">{{ schema.name }}</option>
             </select>
           </label>
-          <label>
+          <label class="ctx-field narrow">
             <span>导出格式</span>
             <select v-model="exportFormat">
               <option value="CSV">CSV</option>
               <option value="PARQUET">PARQUET</option>
             </select>
           </label>
-          <label>
-            <span>Snapshot ID（Time-Travel，可选）</span>
+          <label class="ctx-field">
+            <span>Snapshot ID（可选）</span>
             <input
               v-model="snapshotInput"
               type="text"
               inputmode="numeric"
-              placeholder="留空读取最新快照"
+              placeholder="最新快照"
             />
           </label>
-        </div>
-        <p v-if="metadataError" role="alert">{{ metadataError }}</p>
-      </section>
+          <p v-if="metadataError" class="ctx-error" role="alert">{{ metadataError }}</p>
+        </section>
 
-      <section class="editor-card" aria-label="SQL 编辑器">
-        <div class="editor-bar">
-          <span>SQL</span>
-          <span>{{ selectedCatalog || 'catalog' }} / {{ selectedSchema || 'schema' }}</span>
-        </div>
-        <label class="sql-field">
-          <span class="sr-only">SQL</span>
-          <textarea
+        <section class="editor-card" aria-label="SQL 编辑器">
+          <div class="editor-toolbar">
+            <div class="toolbar-left">
+              <span class="context-pill">{{ selectedCatalog || 'catalog' }}.{{ selectedSchema || 'schema' }}</span>
+              <span v-if="snapshotInput.trim()" class="snapshot-pill">Snapshot #{{ snapshotInput.trim() }}</span>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" class="btn-secondary" :disabled="submitting" @click="run('EXPORT')">Export</button>
+              <button type="button" class="btn-primary" :disabled="submitting" @click="run('PREVIEW')">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
+                  <polygon points="5 3 19 12 5 21 5 3" />
+                </svg>
+                Preview
+              </button>
+            </div>
+          </div>
+
+          <SqlCodeEditor
             v-model="sql"
-            data-surface="dark"
-            rows="12"
-            spellcheck="false"
-            autocomplete="off"
-            placeholder="SELECT * FROM table_name WHERE partition_key = 'value'"
+            placeholder="SELECT * FROM table_name LIMIT 100"
+            @run="run('PREVIEW')"
           />
-        </label>
 
-        <div class="actions">
-          <button type="button" class="primary" :disabled="submitting" @click="run('PREVIEW')">
-            <span aria-hidden="true">▶</span> Preview
-          </button>
-          <button type="button" :disabled="submitting" @click="run('EXPORT')">Export</button>
-          <span v-if="currentQueryId" class="query-id">Query {{ currentQueryId }}</span>
-        </div>
-      </section>
-    </div>
+          <div v-if="currentQueryId" class="editor-footer">
+            <span>Query {{ currentQueryId }}</span>
+          </div>
+        </section>
 
-    <section class="result-card" aria-label="查询状态与结果">
-      <div class="result-heading">
-        <h2>执行结果</h2>
-        <span v-if="currentStatus" class="status" :data-status="currentStatus" aria-live="polite">{{ currentStatus }}</span>
+        <section class="result-card" aria-label="查询状态与结果">
+          <div class="result-heading">
+            <div class="result-title">
+              <h2>执行结果</h2>
+              <span v-if="preview" class="row-count">{{ preview.rows.length }} 行 · {{ preview.columns.length }} 列</span>
+            </div>
+            <span v-if="currentStatus" class="status" :data-status="currentStatus" aria-live="polite">{{ currentStatus }}</span>
+          </div>
+          <p v-if="errorMessage" class="alert-box" role="alert" aria-live="assertive">{{ errorMessage }}</p>
+          <p v-if="notice" class="notice" aria-live="polite">{{ notice }}</p>
+          <p v-if="!preview && !errorMessage && !notice" class="empty">点击左侧表名快速生成 SQL，或按 ⌘+Enter 运行预览。</p>
+
+          <template v-if="preview">
+            <p v-if="preview.truncated" class="truncated">结果已由服务端截断</p>
+            <p v-if="preview.rows.length === 0" class="empty">查询完成，暂无数据</p>
+            <div v-else class="table-scroll">
+              <table aria-label="查询结果">
+                <thead>
+                  <tr>
+                    <th v-for="(column, index) in preview.columns" :key="`${column}-${index}`" scope="col">
+                      <span>{{ column }}</span>
+                      <small>{{ preview.types[index] }}</small>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(row, rowIndex) in preview.rows" :key="rowIndex">
+                    <td v-for="(cell, cellIndex) in row" :key="cellIndex" :title="cellText(cell)">{{ cellText(cell) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </template>
+        </section>
       </div>
-      <p v-if="errorMessage" role="alert" aria-live="assertive">{{ errorMessage }}</p>
-      <p v-if="notice" class="notice" aria-live="polite">{{ notice }}</p>
-      <p v-if="!preview && !errorMessage && !notice" class="empty">提交查询后，状态和结果会显示在这里。</p>
-
-      <template v-if="preview">
-        <p v-if="preview.truncated" class="truncated">结果已由服务端截断</p>
-        <p v-if="preview.rows.length === 0" class="empty">查询完成，暂无数据</p>
-        <div v-else class="table-scroll">
-          <table aria-label="查询结果">
-            <thead>
-              <tr>
-                <th v-for="(column, index) in preview.columns" :key="`${column}-${index}`" scope="col">
-                  {{ column }}
-                  <small>{{ preview.types[index] }}</small>
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(row, rowIndex) in preview.rows" :key="rowIndex">
-                <td v-for="(cell, cellIndex) in row" :key="cellIndex">{{ cellText(cell) }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </template>
-    </section>
+    </div>
   </section>
 </template>
 
 <style scoped>
-.workbench-page { display: grid; gap: var(--space-md); }
-.page-heading { display: grid; gap: var(--space-xs); }
-.page-heading h1 { margin: var(--space-3xs) 0 0; font-size: clamp(var(--text-2xl), 4vw, 2.75rem); }
-.page-heading > p { max-width: 54ch; margin: 0; color: var(--color-neutral); line-height: 1.55; }
-.eyebrow { margin: 0; color: var(--color-accent); font: 650 var(--text-xs)/1.4 var(--font-body); letter-spacing: var(--tracking-label); }
-.query-workspace { min-width: 0; display: grid; gap: var(--space-sm); }
-.context-card, .result-card {
-  min-width: 0;
+.workbench-page { display: grid; gap: var(--space-sm); min-width: 0; }
+.compact-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  padding-bottom: 0.5rem;
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+}
+.header-left { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.75rem; min-width: 0; }
+.compact-header h1 { margin: 0; font-size: var(--text-xl); }
+.header-sub { color: var(--color-muted); font-size: var(--text-xs); }
+.kbd-hint {
+  padding: 0.2rem 0.5rem;
+  border-radius: var(--radius-input);
+  border: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-surface);
+  color: var(--color-muted);
+  font: 500 0.7rem/1.3 var(--font-outlier);
+}
+
+.workbench-grid { display: grid; gap: var(--space-sm); min-width: 0; }
+.workbench-main { display: grid; gap: var(--space-sm); min-width: 0; align-content: start; }
+
+.table-explorer {
   border: var(--rule-hair) solid var(--color-rule);
   border-radius: var(--radius-card);
-  padding: var(--space-sm);
-  color: var(--color-ink);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+  display: grid;
+  grid-template-rows: auto 1fr;
+  min-width: 0;
+  overflow: hidden;
+}
+.explorer-head {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.625rem 0.75rem;
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  color: var(--color-ink-2);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  background: var(--color-paper);
+}
+.count-pill {
+  margin-left: auto;
+  padding: 0.05rem 0.4rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-paper-2);
+  color: var(--color-muted);
+  font-size: 0.6875rem;
+}
+.explorer-body { padding: 0.5rem; max-height: 16rem; overflow: auto; }
+.explorer-hint { margin: 0.5rem 0.25rem; color: var(--color-muted); font-size: var(--text-xs); line-height: 1.5; }
+.explorer-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 0.2rem; }
+.explorer-item { display: flex; align-items: center; gap: 0.25rem; }
+.explorer-table-btn {
+  flex: 1;
+  min-width: 0;
+  min-height: 1.9rem;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  border: 0;
+  border-radius: var(--radius-input);
+  padding: 0.25rem 0.45rem;
+  color: var(--color-ink-2);
+  background: transparent;
+  font: 500 var(--text-xs)/1.3 var(--font-outlier);
+  text-align: left;
+  cursor: pointer;
+}
+.explorer-table-btn span { overflow: hidden; text-overflow: ellipsis; }
+.explorer-table-btn:hover { background: var(--color-paper-2); color: var(--color-accent); }
+.mini-count-btn {
+  min-height: 1.5rem;
+  padding: 0 0.35rem;
+  border: var(--rule-hair) solid var(--color-rule);
+  border-radius: 0.3rem;
+  background: var(--color-paper);
+  color: var(--color-muted);
+  font: 600 0.625rem/1 var(--font-outlier);
+  cursor: pointer;
+}
+.mini-count-btn:hover { border-color: var(--color-accent); color: var(--color-accent); background: var(--color-accent-soft); }
+
+.context-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: 0.625rem;
+  padding: 0.75rem;
+  border: var(--rule-hair) solid var(--color-rule);
+  border-radius: var(--radius-card);
   background: var(--color-surface);
   box-shadow: var(--shadow-card);
 }
-.context-heading { display: grid; gap: var(--space-2xs); margin-block-end: var(--space-sm); }
-.context-heading > div { display: flex; align-items: center; gap: var(--space-xs); }
-.context-heading span { color: var(--color-accent); font: 650 var(--text-xs)/1 var(--font-body); }
-.context-heading h2, .result-heading h2 { margin: 0; font-size: var(--text-md); }
-.context-heading p { margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: 1.5; }
-.selectors { display: grid; gap: var(--space-xs); }
-label { display: grid; gap: var(--space-2xs); color: var(--color-neutral); font-size: var(--text-sm); font-weight: 650; }
-select, input { width: 100%; padding-inline: var(--space-xs); }
+.ctx-field { display: grid; gap: 0.25rem; min-width: 0; }
+.ctx-field span { color: var(--color-muted); font-size: 0.72rem; font-weight: 600; }
+.ctx-field select, .ctx-field input { width: 100%; padding: 0 0.6rem; font-size: var(--text-sm); }
+.ctx-error { grid-column: 1 / -1; margin: 0; color: var(--color-error); font-size: var(--text-xs); }
+
 .editor-card {
-  min-width: 0;
-  overflow: clip;
-  border: var(--rule-hair) solid var(--color-graphite-2);
+  border: var(--rule-hair) solid var(--color-rule);
   border-radius: var(--radius-card);
-  color: var(--color-code);
-  background: var(--color-graphite);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  min-width: 0;
+}
+.editor-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-paper);
+}
+.toolbar-left { display: flex; align-items: center; gap: 0.45rem; }
+.context-pill {
+  padding: 0.2rem 0.5rem;
+  border-radius: var(--radius-input);
+  background: var(--color-paper-2);
+  color: var(--color-ink-2);
+  font: 500 0.75rem/1.3 var(--font-outlier);
+}
+.snapshot-pill {
+  padding: 0.2rem 0.5rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font: 600 0.72rem/1.3 var(--font-outlier);
+}
+.toolbar-actions { display: flex; align-items: center; gap: 0.45rem; }
+.btn-primary, .btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  height: 2rem;
+  min-height: 2rem;
+  padding: 0 0.75rem;
+  border-radius: var(--radius-input);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--dur-micro), border-color var(--dur-micro);
+}
+.btn-primary {
+  border: var(--rule-hair) solid var(--color-ink);
+  background: var(--color-ink);
+  color: #ffffff;
+}
+.btn-primary:hover:not(:disabled) { background: #27272a; border-color: #27272a; }
+.btn-secondary {
+  border: var(--rule-hair) solid var(--color-rule-2);
+  background: var(--color-surface);
+  color: var(--color-ink-2);
+}
+.btn-secondary:hover:not(:disabled) { background: var(--color-paper-2); border-color: var(--color-neutral); }
+.editor-footer {
+  padding: 0.35rem 0.75rem;
+  border-top: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-paper);
+  color: var(--color-muted);
+  font: 500 0.7rem/1.3 var(--font-outlier);
+}
+
+.result-card {
+  min-width: 0;
+  border: var(--rule-hair) solid var(--color-rule);
+  border-radius: var(--radius-card);
+  padding: 0.875rem;
+  background: var(--color-surface);
   box-shadow: var(--shadow-card);
 }
-.editor-bar {
+.result-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-xs);
-  min-height: 2.75rem;
-  padding-inline: var(--space-sm);
-  border-block-end: var(--rule-hair) solid var(--color-graphite-2);
-  color: var(--color-code-muted);
-  font: 500 var(--text-xs)/1 var(--font-outlier);
+  gap: 0.5rem;
+  padding-bottom: 0.625rem;
+  border-bottom: var(--rule-hair) solid var(--color-rule);
 }
-.editor-bar span:first-child { color: var(--color-code); font-weight: 600; letter-spacing: var(--tracking-label); }
-.sql-field { display: block; }
-.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-textarea {
-  width: 100%;
-  min-height: 11.5rem;
-  display: block;
-  resize: vertical;
-  border: 0;
-  border-radius: 0;
-  outline-offset: -2px;
-  padding: var(--space-md);
-  color: var(--color-code);
-  background: var(--color-graphite);
-  caret-color: var(--color-accent-on-dark);
-  font: 400 0.9rem/1.7 var(--font-outlier);
-  tab-size: 2;
+.result-title { display: flex; align-items: baseline; gap: 0.625rem; }
+.result-heading h2 { margin: 0; font-size: var(--text-md); }
+.row-count { color: var(--color-muted); font-size: var(--text-xs); }
+.status {
+  border-radius: var(--radius-pill);
+  padding: 0.15rem 0.55rem;
+  color: var(--color-accent);
+  background: var(--color-accent-soft);
+  font: 600 0.7rem/1.4 var(--font-outlier);
 }
-textarea::placeholder { color: var(--color-code-muted); }
-.actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-2xs);
-  padding: var(--space-xs) var(--space-sm);
-  border-block-start: var(--rule-hair) solid var(--color-graphite-2);
-  color: var(--color-code);
-  background: var(--color-graphite-2);
-}
-button {
-  border: var(--rule-hair) solid var(--color-code-muted);
-  border-radius: var(--radius-input);
-  padding-inline: var(--space-sm);
-  color: var(--color-code);
-  background: var(--color-graphite);
-  cursor: pointer;
-  font-weight: 700;
-  transition: background-color var(--dur-short) var(--ease-out);
-}
-button.primary { border-color: var(--color-accent); color: var(--color-accent-ink); background: var(--color-accent); }
-.query-id { width: 100%; color: var(--color-code-muted); font: 500 var(--text-xs)/1.5 var(--font-body); overflow-wrap: anywhere; }
-.result-card { min-height: 12rem; }
-.result-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-sm); padding-block-end: var(--space-xs); border-block-end: var(--rule-hair) solid var(--color-rule); }
-.status { border-radius: var(--radius-pill); padding: var(--space-3xs) var(--space-2xs); color: var(--color-accent-hover); background: var(--color-accent-soft); font: 650 var(--text-xs)/1.4 var(--font-body); }
 .status[data-status="FINISHED"] { color: var(--color-success); background: var(--color-success-soft); }
 .status[data-status="FAILED"], .status[data-status="REJECTED"], .status[data-status="TIMEOUT"] { color: var(--color-error); background: var(--color-error-soft); }
-[role="alert"] { color: var(--color-error); overflow-wrap: anywhere; }
-.notice { color: var(--color-success); }
-.empty { color: var(--color-muted); }
-.truncated { color: var(--color-warning); font-size: var(--text-sm); font-weight: 700; }
-.table-scroll { max-width: 100%; overflow: auto; margin-block-start: var(--space-sm); }
-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
-th, td { min-width: 8rem; border-block-end: var(--rule-hair) solid var(--color-rule); padding: var(--space-xs); text-align: start; vertical-align: top; }
-th { position: sticky; inset-block-start: 0; color: var(--color-ink-2); background: var(--color-paper-2); font-family: var(--font-body); font-size: var(--text-xs); }
-th small { display: block; margin-block-start: var(--space-3xs); color: var(--color-muted); font-family: var(--font-body); font-weight: 400; }
-td { font-family: var(--font-outlier); }
-
-@media (hover: hover) and (pointer: fine) {
-  button.primary:hover { background: var(--color-accent-hover); }
+.alert-box {
+  margin: 0.75rem 0 0;
+  padding: 0.625rem 0.75rem;
+  border-radius: var(--radius-input);
+  border: var(--rule-hair) solid #fecaca;
+  background: var(--color-error-soft);
+  color: var(--color-error);
+  font-size: var(--text-sm);
 }
+.notice { margin: 0.625rem 0 0; color: var(--color-success); font-size: var(--text-xs); font-weight: 500; }
+.empty { margin: 0.875rem 0 0.25rem; color: var(--color-muted); font-size: var(--text-sm); }
+.truncated { margin: 0.5rem 0 0; color: var(--color-warning); font-size: var(--text-xs); font-weight: 600; }
 
-@media (min-width: 48rem) {
-  .page-heading { grid-template-columns: minmax(0, 1fr) minmax(18rem, 34rem); align-items: end; }
-  .page-heading > p { justify-self: end; }
-  .context-heading { grid-template-columns: minmax(0, 1fr) minmax(18rem, 34rem); align-items: end; }
-  .context-heading p { justify-self: end; text-align: end; }
-  .selectors { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .context-card, .result-card { padding: var(--space-md); }
-  .query-id { width: auto; margin-inline-start: auto; }
+.table-scroll {
+  max-width: 100%;
+  max-height: 28rem;
+  overflow: auto;
+  margin-top: 0.625rem;
+  border: var(--rule-hair) solid var(--color-rule);
+  border-radius: var(--radius-input);
+}
+table { width: 100%; border-collapse: collapse; font-size: var(--text-xs); }
+thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--color-paper);
+  color: var(--color-ink-2);
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  padding: 0.5rem 0.65rem;
+  text-align: left;
+  font-weight: 600;
+  white-space: nowrap;
+}
+th small { display: block; color: var(--color-muted); font: 400 0.65rem/1.2 var(--font-outlier); margin-top: 0.1rem; }
+td {
+  max-width: 22rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  padding: 0.45rem 0.65rem;
+  color: var(--color-ink);
+  font-family: var(--font-outlier);
+}
+tbody tr:nth-child(even) { background: #fcfcfd; }
+tbody tr:hover { background: var(--color-accent-soft); }
+tbody tr:last-child td { border-bottom: 0; }
+
+@media (min-width: 64rem) {
+  .workbench-grid { grid-template-columns: 14.5rem minmax(0, 1fr); align-items: start; }
+  .explorer-body { max-height: 36rem; }
 }
 </style>

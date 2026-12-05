@@ -1,26 +1,24 @@
-/* Hallmark · genre: modern-minimal · theme: Cobalt · macrostructure: Workbench · design-system: design.md · designed-as-app
- * pre-emit critique: P5 H5 E5 S5 R5 V4 · contrast: pass (40–41)
- * nav: N2 side rail · footer: none · slop: pass (42–45) · honest: pass (46) · chrome: pass (47)
- * tokens: pass (48) · responsive: pass (49) · icons: pass (30) · mobile: pass (34, 49, 50–57)
- */
 @import "../tokens.css";
 
 :root {
   color: var(--color-ink);
   background: var(--color-paper);
   font-family: var(--font-body);
+  font-size: 16px;
   font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
 }
 
 * { box-sizing: border-box; }
 html, body { overflow-x: clip; }
-body { margin: 0; min-width: 20rem; min-height: 100dvh; background: var(--color-paper); }
+body { margin: 0; min-width: 20rem; min-height: 100dvh; background: var(--color-paper); color: var(--color-ink); }
 button, input, select, textarea { font: inherit; }
 button, a, input, select, textarea { -webkit-tap-highlight-color: transparent; }
 button, a { white-space: nowrap; }
-button { min-height: 2.75rem; }
-input:not([type="checkbox"]), select { min-height: 2.75rem; }
+button { min-height: 2.125rem; }
+input:not([type="checkbox"]), select { min-height: 2.125rem; }
 input, select, textarea {
   color: var(--color-ink);
   border: var(--rule-hair) solid var(--color-rule-2);
@@ -28,33 +26,34 @@ input, select, textarea {
   outline: var(--rule-fine) solid transparent;
   outline-offset: 1px;
   background: var(--color-surface);
+  transition: border-color var(--dur-micro) var(--ease-out), box-shadow var(--dur-micro) var(--ease-out);
+}
+input:focus, select:focus {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
 }
 input::placeholder, textarea::placeholder { color: var(--color-muted); }
 input:disabled, select:disabled, textarea:disabled, button:disabled {
   cursor: not-allowed;
-  opacity: 0.52;
+  opacity: 0.5;
 }
 :focus-visible {
   outline: var(--rule-fine) solid var(--color-focus) !important;
   outline-offset: 2px;
 }
-a { color: var(--color-accent-hover); text-underline-offset: 0.2em; }
-a:active { color: var(--color-accent); }
-h1, h2, h3 { color: var(--color-ink); font-family: var(--font-display); font-style: normal; letter-spacing: var(--tracking-display); }
-h1, h2, h3 { overflow-wrap: anywhere; min-width: 0; }
+a { color: var(--color-accent); text-underline-offset: 0.2em; }
+h1, h2, h3 {
+  color: var(--color-ink);
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: var(--tracking-display);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
 ::selection { color: var(--color-accent-ink); background: var(--color-accent); }
 
 @media (hover: hover) and (pointer: fine) {
-  input:not(:disabled):hover, select:not(:disabled):hover, textarea:not(:disabled):not([data-surface="dark"]):hover {
-    background: var(--color-paper-2);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    scroll-behavior: auto !important;
-    transition-duration: var(--dur-micro) !important;
-    animation-duration: var(--dur-micro) !important;
-    animation-iteration-count: 1 !important;
+  input:not(:disabled):hover, select:not(:disabled):hover {
+    border-color: var(--color-neutral);
   }
 }

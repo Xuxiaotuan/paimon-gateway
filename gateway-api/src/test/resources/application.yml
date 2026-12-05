@@ -1,0 +1,17 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:gateway-tests;MODE=PostgreSQL;DB_CLOSE_DELAY=-1
+    username: sa
+    password:
+
+gateway:
+  execution:
+    preview-backend: flink
+  auth:
+    enabled: false
+
+pekko:
+  enabled: false
+
+flink:
+  recovery-enabled: false

@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: paimon-gateway
+  labels:
+    app.kubernetes.io/part-of: paimon-gateway
+    kubernetes.io/metadata.name: paimon-gateway

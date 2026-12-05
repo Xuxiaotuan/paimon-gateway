@@ -1,0 +1,13 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway-api
+  namespace: paimon-gateway
+spec:
+  template:
+    spec:
+      containers:
+        - name: gateway-api
+          env:
+            - name: PEKKO_QUERY_SERVICE_TOKEN
+              $patch: delete

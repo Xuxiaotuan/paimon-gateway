@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: paimon-gateway-config
+  namespace: paimon-gateway
+data:
+  GATEWAY_EXECUTION_PREVIEW_BACKEND: "pekko"
+  PEKKO_ENABLED: "true"
+  GRAVITINO_URL: "http://gravitino.bigdata-lab.svc.cluster.local.:8090"
+  GRAVITINO_METALAKE: "bigdata"
+  METADATA_POLICY_FALLBACK: "true"
+  FLINK_RECOVERY_ENABLED: "false"
+  RESULT_DOWNLOAD_BASE_URI: "http://xxt:30883/api/query-results/download"

@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: paimon-gateway-config
+  namespace: paimon-gateway
+data:
+  SPRING_DATASOURCE_URL: jdbc:postgresql://postgresql:5432/paimon_gateway
+  SPRING_DATASOURCE_USERNAME: paimon_gateway
+  GATEWAY_BASE_URL: http://gateway-api:8080
+  GATEWAY_EXECUTION_PREVIEW_BACKEND: flink
+  PEKKO_ENABLED: "false"
+  PEKKO_QUERY_BASE_URL: http://pekko-query-server:8091
+  PEKKO_QUERY_TIMEOUT: 30s
+  PEKKO_QUERY_MAX_RESULT_BYTES: "2097152"
+  PEKKO_QUERY_EXECUTION_LEASE_DURATION: 90s
+  PEKKO_QUERY_EXECUTION_LEASE_RENEW_INTERVAL: 20s
+  PEKKO_QUERY_RECOVERY_BATCH_SIZE: "100"
+  PEKKO_QUERY_RECOVERY_INTERVAL_MS: "30000"
+  GATEWAY_AUTH_ENABLED: "true"
+  GATEWAY_AUTH_BOOTSTRAP_USERNAME: admin
+  GATEWAY_AUTH_BOOTSTRAP_TENANT_ID: default
+  GATEWAY_AUTH_BOOTSTRAP_REQUESTER_ID: admin
+  GRAVITINO_URL: http://gravitino:8090
+  GRAVITINO_METALAKE: default
+  RUNNER_CALLBACK_URL: http://gateway-api:8080/internal/query-events
+  RESULT_STORAGE_BASE_URI: file:///results/
+  RESULT_STORAGE_CLAIM_NAME: paimon-query-results
+  RESULT_ACCESS_LIFETIME: 5m
+  RESULT_DOWNLOAD_BASE_URI: https://paimon-gateway.example.com/api/query-results/download
+  FLINK_NAMESPACE: paimon-gateway
+  FLINK_RUNNER_IMAGE: paimon-query-runner:1.0.0
+  FLINK_RUNNER_JAR_URI: local:///opt/flink/usrlib/paimon-query-runner.jar
+  FLINK_SESSION_DEPLOYMENT_NAME: paimon-query-session
+  FLINK_SERVICE_ACCOUNT: flink-runtime
+  FLINK_RECOVERY_BATCH_SIZE: "100"
+  FLINK_RECOVERY_INTERVAL_MS: "30000"
+  FLINK_RECOVERY_ENABLED: "true"
+  MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: "true"
+  MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: health,info

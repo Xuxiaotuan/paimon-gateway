@@ -1,0 +1,13 @@
+# Maven build outputs
+target/
+
+# Frontend build outputs and dependencies
+web/node_modules/
+web/dist/
+
+# Local agent state
+.omc/
+web/.hallmark/
+
+# Local task-planning artifacts
+.superpowers/sdd/

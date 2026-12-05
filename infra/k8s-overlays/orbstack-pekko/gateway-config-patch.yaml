@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: paimon-gateway-config
+  namespace: paimon-gateway
+data:
+  GATEWAY_PREVIEW_BACKEND: pekko
+  GATEWAY_EXECUTION_PREVIEW_BACKEND: pekko
+  PEKKO_ENABLED: "true"
+  FLINK_RECOVERY_ENABLED: "false"
+  GATEWAY_AUTH_BOOTSTRAP_USERNAME: acceptance-user
+  GATEWAY_AUTH_BOOTSTRAP_TENANT_ID: task-10-e2e
+  GATEWAY_AUTH_BOOTSTRAP_REQUESTER_ID: requester-a
+  RESULT_DOWNLOAD_BASE_URI: http://127.0.0.1:18080/api/query-results/download

@@ -1,0 +1,145 @@
+name: paimon-gateway
+
+# Local PREVIEW uses the single-node Pekko service and a real filesystem Paimon
+# fixture. EXPORT and runtime metadata still require Flink/Kubernetes.
+services:
+  postgresql:
+    image: postgres:16.10-alpine3.22
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in an external env file}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in an external env file}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in an external env file}
+    volumes:
+      - postgresql-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+    restart: unless-stopped
+
+  gravitino:
+    image: paimon-gravitino:1.2.0
+    build:
+      context: gravitino
+    volumes:
+      - gravitino-data:/root/gravitino/data
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8090/api/version"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    networks: [backend]
+    restart: unless-stopped
+
+  gateway-api:
+    image: paimon-gateway-api:1.0.0
+    build:
+      context: ../gateway-api
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgresql:5432/${POSTGRES_DB:?set POSTGRES_DB in an external env file}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:?set POSTGRES_USER in an external env file}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in an external env file}
+      GATEWAY_BASE_URL: http://gateway-api:8080
+      GATEWAY_AUTH_JWT_SECRET: ${GATEWAY_AUTH_JWT_SECRET:?set GATEWAY_AUTH_JWT_SECRET in an external env file}
+      GATEWAY_JOB_TOKEN_SECRET: ${GATEWAY_JOB_TOKEN_SECRET:?set GATEWAY_JOB_TOKEN_SECRET in an external env file}
+      RESULT_ACCESS_SIGNING_SECRET: ${RESULT_ACCESS_SIGNING_SECRET:?set RESULT_ACCESS_SIGNING_SECRET in an external env file}
+      GATEWAY_AUTH_BOOTSTRAP_USERNAME: ${GATEWAY_AUTH_BOOTSTRAP_USERNAME:?set GATEWAY_AUTH_BOOTSTRAP_USERNAME in an external env file}
+      GATEWAY_AUTH_BOOTSTRAP_PASSWORD: ${GATEWAY_AUTH_BOOTSTRAP_PASSWORD:?set GATEWAY_AUTH_BOOTSTRAP_PASSWORD in an external env file}
+      GATEWAY_AUTH_BOOTSTRAP_TENANT_ID: ${GATEWAY_AUTH_BOOTSTRAP_TENANT_ID:?set GATEWAY_AUTH_BOOTSTRAP_TENANT_ID in an external env file}
+      GATEWAY_AUTH_BOOTSTRAP_REQUESTER_ID: ${GATEWAY_AUTH_BOOTSTRAP_REQUESTER_ID:?set GATEWAY_AUTH_BOOTSTRAP_REQUESTER_ID in an external env file}
+      GRAVITINO_URL: http://gravitino:8090
+      RUNNER_CALLBACK_URL: http://gateway-api:8080/internal/query-events
+      RESULT_STORAGE_BASE_URI: file:///results/
+      RESULT_STORAGE_CLAIM_NAME: paimon-query-results
+      RESULT_DOWNLOAD_BASE_URI: http://localhost:${WEB_PORT:-8080}/api/query-results/download
+      FLINK_NAMESPACE: paimon-gateway
+      FLINK_RUNNER_IMAGE: paimon-query-runner:1.0.0
+      FLINK_RUNNER_JAR_URI: local:///opt/flink/usrlib/paimon-query-runner.jar
+      FLINK_SESSION_DEPLOYMENT_NAME: paimon-query-session
+      FLINK_SERVICE_ACCOUNT: flink-runtime
+      MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: "true"
+      GATEWAY_PREVIEW_BACKEND: ${GATEWAY_PREVIEW_BACKEND:-pekko}
+      GATEWAY_EXECUTION_PREVIEW_BACKEND: ${GATEWAY_PREVIEW_BACKEND:-pekko}
+      PEKKO_ENABLED: ${PEKKO_ENABLED:-true}
+      PEKKO_QUERY_BASE_URL: http://pekko-query-server:8091
+      PEKKO_QUERY_SERVICE_TOKEN: ${PEKKO_QUERY_SERVICE_TOKEN:-task-10-compose-test-token}
+      PEKKO_QUERY_TIMEOUT: 30s
+      PEKKO_QUERY_MAX_RESULT_BYTES: "2097152"
+      RUNTIME_DESCRIPTOR_MAX_ROWS: "1000"
+    volumes:
+      - query-results:/results
+    depends_on:
+      postgresql:
+        condition: service_healthy
+      gravitino:
+        condition: service_healthy
+      pekko-query-server:
+        condition: service_healthy
+    networks: [backend]
+    restart: unless-stopped
+
+  paimon-fixture:
+    image: paimon-pekko-fixture:1.0.0
+    build:
+      context: ..
+      dockerfile: pekko-query-server/Dockerfile
+      target: fixture
+    command: ["/warehouse"]
+    volumes:
+      - paimon-warehouse:/warehouse
+    networks: [backend]
+    restart: "no"
+
+  pekko-query-server:
+    image: paimon-pekko-query-server:1.0.0
+    build:
+      context: ..
+      dockerfile: pekko-query-server/Dockerfile
+      target: runtime
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    environment:
+      PEKKO_QUERY_SERVICE_TOKEN: ${PEKKO_QUERY_SERVICE_TOKEN:-task-10-compose-test-token}
+      PEKKO_QUERY_E2E_READ_HOOK_ENABLED: ${PEKKO_QUERY_E2E_READ_HOOK_ENABLED:-false}
+      PEKKO_QUERY_E2E_READ_HOOK_CONFIRMATION: ${PEKKO_QUERY_E2E_READ_HOOK_CONFIRMATION:-disabled}
+    volumes:
+      - ./pekko/application-compose.conf:/etc/paimon-query/application-prod.conf:ro
+      - paimon-warehouse:/warehouse:ro
+    depends_on:
+      paimon-fixture:
+        condition: service_completed_successfully
+    networks: [backend]
+    restart: unless-stopped
+
+  gateway-web:
+    image: paimon-gateway-web:1.0.0
+    build:
+      context: ../web
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    depends_on:
+      gateway-api:
+        condition: service_healthy
+    networks: [backend, edge]
+    restart: unless-stopped
+
+volumes:
+  postgresql-data:
+  gravitino-data:
+  query-results:
+  paimon-warehouse:
+
+networks:
+  backend:
+    internal: true
+  edge:

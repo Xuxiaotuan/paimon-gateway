@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: paimon-query-results
+  namespace: paimon-gateway
+  annotations:
+    paimon-gateway.io/storage-requirement: RWX volume shared by Gateway and every Flink pod
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 100Gi

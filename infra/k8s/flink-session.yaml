@@ -1,0 +1,56 @@
+apiVersion: flink.apache.org/v1beta1
+kind: FlinkDeployment
+metadata:
+  name: paimon-query-session
+  namespace: paimon-gateway
+  labels:
+    app.kubernetes.io/name: paimon-query-session
+    app.kubernetes.io/part-of: paimon-gateway
+spec:
+  image: paimon-query-runner:1.0.0
+  imagePullPolicy: IfNotPresent
+  flinkVersion: v1_19
+  serviceAccount: flink-runtime
+  flinkConfiguration:
+    taskmanager.numberOfTaskSlots: "2"
+    kubernetes.operator.job.autoscaler.enabled: "false"
+  podTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: paimon-query-runtime
+        app.kubernetes.io/part-of: paimon-gateway
+        paimon.company.com/runtime: flink
+    spec:
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 9999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: flink-main-container
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: results
+              mountPath: /results
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: results
+          persistentVolumeClaim:
+            claimName: paimon-query-results
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+  jobManager:
+    resource:
+      cpu: 1
+      memory: 2048m
+  taskManager:
+    replicas: 2
+    resource:
+      cpu: 1
+      memory: 2048m

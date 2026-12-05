@@ -1,0 +1,74 @@
+spring:
+  web:
+    resources:
+      static-locations: ${GATEWAY_STATIC_LOCATIONS:classpath:/static/,file:/app/static/}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+
+metadata:
+  policy-fallback: ${METADATA_POLICY_FALLBACK:false}
+  cache:
+    max-size: 256
+    ttl: 5m
+  tenant-policies: {}
+
+gateway:
+  base-url: ${GATEWAY_BASE_URL:http://localhost:8080}
+  job-token-secret: ${GATEWAY_JOB_TOKEN_SECRET:local-development-job-token-secret}
+  job-token-lifetime: ${GATEWAY_JOB_TOKEN_LIFETIME:24h}
+  execution:
+    preview-backend: ${GATEWAY_PREVIEW_BACKEND:flink}
+  auth:
+    enabled: ${GATEWAY_AUTH_ENABLED:true}
+    jwt-secret: ${GATEWAY_AUTH_JWT_SECRET:}
+    bootstrap:
+      username: ${GATEWAY_AUTH_BOOTSTRAP_USERNAME:}
+      password: ${GATEWAY_AUTH_BOOTSTRAP_PASSWORD:}
+      tenant-id: ${GATEWAY_AUTH_BOOTSTRAP_TENANT_ID:}
+      requester-id: ${GATEWAY_AUTH_BOOTSTRAP_REQUESTER_ID:}
+
+pekko:
+  enabled: ${PEKKO_ENABLED:false}
+
+pekko-query:
+  base-url: ${PEKKO_QUERY_BASE_URL:http://localhost:8091}
+  service-token: ${PEKKO_QUERY_SERVICE_TOKEN:}
+  timeout: ${PEKKO_QUERY_TIMEOUT:30s}
+  max-result-bytes: ${PEKKO_QUERY_MAX_RESULT_BYTES:2097152}
+  terminal-event-attempts: ${PEKKO_QUERY_TERMINAL_EVENT_ATTEMPTS:5}
+  terminal-event-retry-delay: ${PEKKO_QUERY_TERMINAL_EVENT_RETRY_DELAY:100ms}
+  execution-lease-duration: ${PEKKO_QUERY_EXECUTION_LEASE_DURATION:90s}
+  execution-lease-renew-interval: ${PEKKO_QUERY_EXECUTION_LEASE_RENEW_INTERVAL:20s}
+  recovery-batch-size: ${PEKKO_QUERY_RECOVERY_BATCH_SIZE:100}
+  recovery-interval-ms: ${PEKKO_QUERY_RECOVERY_INTERVAL_MS:30000}
+
+flink:
+  namespace: ${FLINK_NAMESPACE:paimon-gateway}
+  runner-image: ${FLINK_RUNNER_IMAGE:paimon-query-runner:1.0.0}
+  runner-jar-uri: ${FLINK_RUNNER_JAR_URI:local:///opt/flink/usrlib/paimon-query-runner.jar}
+  session-deployment-name: ${FLINK_SESSION_DEPLOYMENT_NAME:paimon-query-session}
+  service-account: ${FLINK_SERVICE_ACCOUNT:flink}
+  recovery-batch-size: ${FLINK_RECOVERY_BATCH_SIZE:100}
+  recovery-interval-ms: ${FLINK_RECOVERY_INTERVAL_MS:30000}
+  recovery-enabled: ${FLINK_RECOVERY_ENABLED:true}
+
+gravitino:
+  base-url: ${GRAVITINO_URL:http://localhost:8090}
+  metalake: ${GRAVITINO_METALAKE:default}
+
+runtime-descriptor:
+  max-rows: ${QUERY_MAX_ROWS:1000}
+  callback-url: ${RUNNER_CALLBACK_URL:http://localhost:8080/internal/query-events}
+
+result-storage:
+  base-uri: ${RESULT_STORAGE_BASE_URI:file:///results/}
+  claim-name: ${RESULT_STORAGE_CLAIM_NAME:paimon-query-results}
+
+result-access:
+  lifetime: ${RESULT_ACCESS_LIFETIME:5m}
+  signing-secret: ${RESULT_ACCESS_SIGNING_SECRET:local-development-result-signing-secret}
+  download-base-uri: ${RESULT_DOWNLOAD_BASE_URI:http://localhost:8080/api/query-results/download}

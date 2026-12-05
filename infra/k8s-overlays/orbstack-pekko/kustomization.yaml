@@ -1,0 +1,129 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../k8s
+  - fixture-job.yaml
+  - gravitino-bootstrap-job.yaml
+  - gravitino-bootstrap-network-policy.yaml
+  - network-policy-probe.yaml
+configMapGenerator:
+  - name: gravitino-bootstrap
+    namespace: paimon-gateway
+    files:
+      - gravitino-bootstrap.sh
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  - target:
+      group: flink.apache.org
+      version: v1beta1
+      kind: FlinkDeployment
+      name: paimon-query-session
+    patch: |-
+      $patch: delete
+      apiVersion: flink.apache.org/v1beta1
+      kind: FlinkDeployment
+      metadata:
+        name: paimon-query-session
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: Ingress
+      name: paimon-gateway
+    patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: paimon-gateway
+  - target:
+      group: ""
+      version: v1
+      kind: ServiceAccount
+      name: flink-runtime
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: flink-runtime
+  - target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: Role
+      name: flink-runtime|gateway-flink-resources
+    patch: |-
+      $patch: delete
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata:
+        name: ignored-by-target
+  - target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: RoleBinding
+      name: flink-runtime|gateway-flink-resources
+    patch: |-
+      $patch: delete
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: ignored-by-target
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: flink-runtime
+    patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: flink-runtime
+  - path: namespace-patch.yaml
+  - path: gateway-config-patch.yaml
+  - path: gateway-deployment-patch.yaml
+  - path: gateway-network-policy-patch.yaml
+  - path: gateway-web-patch.yaml
+  - path: query-server-config-patch.yaml
+  - path: gravitino-warehouse-patch.yaml
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: gravitino
+    patch: |-
+      - op: add
+        path: /spec/ingress/0/from/-
+        value:
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gravitino-bootstrap
+  - target:
+      group: ""
+      version: v1
+      kind: PersistentVolumeClaim
+      name: paimon-query-results
+    patch: |-
+      - op: replace
+        path: /spec/accessModes
+        value: [ReadWriteOnce]
+      - op: replace
+        path: /spec/resources/requests/storage
+        value: 2Gi
+      - op: replace
+        path: /metadata/annotations/paimon-gateway.io~1storage-requirement
+        value: OrbStack single-node RWO volume owned by one Gateway replica
+  - target:
+      group: ""
+      version: v1
+      kind: PersistentVolumeClaim
+      name: paimon-warehouse
+    patch: |-
+      - op: replace
+        path: /spec/resources/requests/storage
+        value: 2Gi
+images:
+  - name: paimon-gateway-api
+    newName: paimon-gateway-api
+    newTag: orbstack-local

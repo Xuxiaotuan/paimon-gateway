@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: paimon-query-server-config
+  namespace: paimon-gateway
+data:
+  application-prod.conf: |
+    include classpath("application.conf")
+
+    paimon-query-server {
+      internal-host = "0.0.0.0"
+      internal-port = 8091
+      service-token = ${?PEKKO_QUERY_SERVICE_TOKEN}
+      max-request-bytes = 65536
+      max-rows = 1000
+      max-timeout-millis = 30000
+      max-splits = 256
+      max-parallelism = 4
+      max-active-queries = 4
+      max-result-bytes = 2097152
+      e2e-read-hook {
+        enabled = true
+        confirmation = "task-10-e2e-slow-read-only"
+        tenant-id = "task-10-e2e"
+        table = "wide_records"
+        row-delay-millis = 5000
+        signal-directory = "/tmp/paimon-query-e2e"
+      }
+      catalogs.local {
+        metastore = "filesystem"
+        warehouse = "file:///warehouse"
+      }
+    }

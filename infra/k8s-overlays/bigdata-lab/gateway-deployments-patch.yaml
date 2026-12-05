@@ -1,0 +1,27 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway-api
+  namespace: paimon-gateway
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+    rollingUpdate: null
+  template:
+    spec:
+      imagePullSecrets:
+        - name: xxt-harbor-pull
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway-api
+  namespace: paimon-gateway
+spec:
+  type: NodePort
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: 30883

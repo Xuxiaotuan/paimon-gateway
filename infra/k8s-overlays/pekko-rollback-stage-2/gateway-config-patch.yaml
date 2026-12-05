@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: paimon-gateway-config
+  namespace: paimon-gateway
+data:
+  GATEWAY_EXECUTION_PREVIEW_BACKEND: flink
+  PEKKO_ENABLED: "false"

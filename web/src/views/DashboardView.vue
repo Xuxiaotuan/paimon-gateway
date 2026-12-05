@@ -158,21 +158,56 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.page { display: grid; gap: var(--space-md); }
-.page-heading { display: grid; gap: var(--space-sm); }
-.page-heading h1 { margin: var(--space-3xs) 0 0; font-size: clamp(var(--text-2xl), 4vw, 2.75rem); }
-.eyebrow { margin: 0; color: var(--color-accent); font: 650 var(--text-xs)/1.4 var(--font-body); letter-spacing: var(--tracking-label); }
-.scope, .freshness { max-width: 78ch; margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: 1.6; }
-.cards { display: grid; border: var(--rule-hair) solid var(--color-rule); border-radius: var(--radius-card); background: var(--color-surface); box-shadow: var(--shadow-card); }
-.card { min-width: 0; padding: var(--space-md); border-block-end: var(--rule-hair) solid var(--color-rule); }
-.card:last-child { border-block-end: 0; }
-.card h2 { margin: 0 0 var(--space-lg); color: var(--color-muted); font: 650 var(--text-xs)/1.4 var(--font-body); letter-spacing: var(--tracking-label); text-transform: uppercase; }
-.card strong { display: block; color: var(--color-ink); font: 600 clamp(2.25rem, 7vw, 3.5rem)/1 var(--font-display); letter-spacing: var(--tracking-display); }
-.card p { margin: var(--space-sm) 0 0; color: var(--color-neutral); font-size: var(--text-sm); line-height: 1.5; }
-.card small { display: block; margin-block-start: var(--space-2xs); color: var(--color-warning); }
-button { justify-self: start; border: var(--rule-hair) solid var(--color-rule-2); border-radius: var(--radius-input); padding-inline: var(--space-sm); color: var(--color-ink-2); background: var(--color-surface); cursor: pointer; font-weight: 650; }
-[role="alert"] { margin: 0; padding: var(--space-xs); border-inline-start: var(--rule-fine) solid var(--color-error); color: var(--color-error); background: var(--color-error-soft); }
-@media (min-width: 40rem) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } .card:nth-child(odd) { border-inline-end: var(--rule-hair) solid var(--color-rule); } .card:nth-last-child(-n+2) { border-block-end: 0; } }
-@media (min-width: 60rem) { .page-heading { grid-template-columns: minmax(0, 1fr) auto; align-items: end; } .page-heading button { justify-self: end; } }
-@media (min-width: 82rem) { .cards { grid-template-columns: repeat(4, minmax(0, 1fr)); } .card { border-block-end: 0; border-inline-end: var(--rule-hair) solid var(--color-rule); } .card:last-child { border-inline-end: 0; } }
+.page { display: grid; gap: var(--space-sm); min-width: 0; }
+.page-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  padding-bottom: 0.5rem;
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+}
+.page-heading h1 { margin: 0; font-size: var(--text-xl); }
+.eyebrow { display: none; }
+.scope, .freshness { max-width: 78ch; margin: 0; color: var(--color-muted); font-size: var(--text-xs); line-height: 1.5; }
+.cards {
+  display: grid;
+  gap: var(--space-sm);
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+}
+.card {
+  min-width: 0;
+  padding: 1rem 1.125rem;
+  border: var(--rule-hair) solid var(--color-rule);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+}
+.card h2 { margin: 0 0 0.65rem; color: var(--color-muted); font: 600 0.72rem/1.4 var(--font-body); letter-spacing: 0.04em; text-transform: uppercase; }
+.card strong { display: block; color: var(--color-ink); font: 600 1.875rem/1.1 var(--font-outlier); letter-spacing: var(--tracking-display); }
+.card p { margin: 0.5rem 0 0; color: var(--color-neutral); font-size: var(--text-xs); line-height: 1.5; }
+.card small { display: block; margin-top: 0.25rem; color: var(--color-warning); font-size: 0.72rem; }
+button {
+  height: 1.9rem;
+  min-height: 1.9rem;
+  border: var(--rule-hair) solid var(--color-rule-2);
+  border-radius: var(--radius-input);
+  padding: 0 0.75rem;
+  color: var(--color-ink-2);
+  background: var(--color-surface);
+  cursor: pointer;
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+button:hover:not(:disabled) { background: var(--color-paper-2); border-color: var(--color-neutral); }
+[role="alert"] {
+  margin: 0;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--radius-input);
+  border: var(--rule-hair) solid #fecaca;
+  color: var(--color-error);
+  background: var(--color-error-soft);
+  font-size: var(--text-xs);
+}
 </style>

@@ -8,7 +8,7 @@ images:
     newTag: bigdata-lab-v5
   - name: paimon-gateway-api
     newName: 100.97.53.78:5001/xxt/paimon-gateway-api
-    newTag: bigdata-lab-v6
+    newTag: bigdata-lab-v7
 patches:
   - target:
       group: flink.apache.org

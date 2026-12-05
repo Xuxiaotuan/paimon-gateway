@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { autocompletion, completionKeymap } from '@codemirror/autocomplete'
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
 import { sql } from '@codemirror/lang-sql'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
-import { EditorState } from '@codemirror/state'
+import { Compartment, EditorState } from '@codemirror/state'
 import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers, placeholder as cmPlaceholder } from '@codemirror/view'
 import { tags } from '@lezer/highlight'
 
@@ -11,9 +12,11 @@ const props = withDefaults(
   defineProps<{
     modelValue: string
     placeholder?: string
+    schema?: Record<string, string[]>
   }>(),
   {
-    placeholder: "SELECT * FROM table_name LIMIT 100",
+    placeholder: 'SELECT * FROM table_name LIMIT 100',
+    schema: () => ({}),
   },
 )
 
@@ -23,6 +26,7 @@ const emit = defineEmits<{
 }>()
 
 const hostRef = ref<HTMLDivElement | null>(null)
+const sqlCompartment = new Compartment()
 let view: EditorView | null = null
 let syncingFromCodeMirror = false
 
@@ -43,8 +47,8 @@ const consoleTheme = EditorView.theme({
     color: '#09090b',
     fontSize: '13.5px',
     fontFamily: '"JetBrains Mono", "SFMono-Regular", Menlo, Monaco, Consolas, monospace',
-    minHeight: '180px',
-    maxHeight: '380px',
+    minHeight: '165px',
+    maxHeight: '360px',
   },
   '.cm-scroller': {
     overflow: 'auto',
@@ -75,12 +79,35 @@ const consoleTheme = EditorView.theme({
   '.cm-selectionBackground, ::selection': {
     backgroundColor: 'rgba(37, 99, 235, 0.14) !important',
   },
+  '.cm-tooltip.cm-tooltip-autocomplete': {
+    border: '1px solid #e4e4e7',
+    borderRadius: '8px',
+    boxShadow: '0 8px 24px -4px rgba(0,0,0,0.1)',
+    overflow: 'hidden',
+    fontFamily: '"JetBrains Mono", monospace',
+    fontSize: '12px',
+  },
 })
 
 function onHiddenInput(event: Event) {
   const value = (event.target as HTMLTextAreaElement).value
   emit('update:modelValue', value)
 }
+
+function insertText(snippet: string) {
+  if (!view) {
+    emit('update:modelValue', props.modelValue ? `${props.modelValue} ${snippet}` : snippet)
+    return
+  }
+  const sel = view.state.selection.main
+  view.dispatch({
+    changes: { from: sel.from, to: sel.to, insert: snippet },
+    selection: { anchor: sel.from + snippet.length },
+  })
+  view.focus()
+}
+
+defineExpose({ insertText })
 
 onMounted(() => {
   if (!hostRef.value) return
@@ -92,7 +119,8 @@ onMounted(() => {
         highlightActiveLineGutter(),
         highlightActiveLine(),
         history(),
-        sql(),
+        sqlCompartment.of(sql({ schema: props.schema, upperCaseKeywords: true })),
+        autocompletion(),
         syntaxHighlighting(sqlHighlight),
         consoleTheme,
         cmPlaceholder(props.placeholder),
@@ -104,6 +132,7 @@ onMounted(() => {
               return true
             },
           },
+          ...completionKeymap,
           ...defaultKeymap,
           ...historyKeymap,
         ]),
@@ -133,6 +162,17 @@ watch(
       })
     }
   },
+)
+
+watch(
+  () => props.schema,
+  (nextSchema) => {
+    if (!view) return
+    view.dispatch({
+      effects: sqlCompartment.reconfigure(sql({ schema: nextSchema, upperCaseKeywords: true })),
+    })
+  },
+  { deep: true },
 )
 
 onBeforeUnmount(() => {

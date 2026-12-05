@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { inject, onBeforeUnmount, onMounted, ref } from 'vue'
-import { routerKey } from 'vue-router'
+import { routeLocationKey, routerKey } from 'vue-router'
 import { ApiRequestError } from '../services/http'
 import {
   createMetadataClient,
@@ -46,6 +46,7 @@ const kindLabels: Record<RuntimeKind, string> = {
 
 const auth = useAuthStore()
 const router = inject(routerKey, null)
+const route = inject(routeLocationKey, null)
 const metadata = createMetadataClient(auth.authenticatedFetch)
 const componentController = new AbortController()
 const catalogs = ref<CatalogNode[]>([])
@@ -85,6 +86,14 @@ async function loadCatalogs() {
       if (onlyCatalog.schemas && onlyCatalog.schemas.length <= 5) {
         await Promise.all(onlyCatalog.schemas.map((s) => toggleSchema(onlyCatalog, s)))
       }
+    }
+    const qCatalog = typeof route?.query?.catalog === 'string' ? route.query.catalog : ''
+    const qSchema = typeof route?.query?.schema === 'string' ? route.query.schema : ''
+    const qTable = typeof route?.query?.table === 'string' ? route.query.table : ''
+    if (qCatalog && qSchema && qTable) {
+      selected.value = { catalog: qCatalog, schema: qSchema, table: qTable }
+      activeKind.value = 'inspect'
+      void loadRuntime()
     }
   } catch (error) {
     if (!componentController.signal.aborted) treeError.value = visibleError(error, 'Catalog 加载失败')
@@ -179,6 +188,18 @@ function selectKind(kind: RuntimeKind | 'inspect') {
   if (activeKind.value === kind) return
   activeKind.value = kind
   void loadRuntime()
+}
+
+function openInSqlWorkbench() {
+  if (!selected.value) return
+  void router?.push({
+    name: 'sql',
+    query: {
+      catalog: selected.value.catalog,
+      schema: selected.value.schema,
+      table: selected.value.table,
+    },
+  })
 }
 
 function openTimeTravel(snapshotId: number) {
@@ -288,8 +309,13 @@ onBeforeUnmount(() => {
 
       <section class="detail-panel" aria-label="表运行态元数据">
         <div v-if="selected" class="table-context">
-          <p class="eyebrow">SELECTED TABLE</p>
-          <h2>{{ selected.catalog }} / {{ selected.schema }} / {{ selected.table }}</h2>
+          <div>
+            <p class="eyebrow">SELECTED TABLE</p>
+            <h2>{{ selected.catalog }} / {{ selected.schema }} / {{ selected.table }}</h2>
+          </div>
+          <button type="button" class="open-sql-btn" @click="openInSqlWorkbench">
+            在 SQL 工作台查询 →
+          </button>
         </div>
         <div v-else class="empty detail-empty">从左侧选择一张表以查看运行态元数据。</div>
 
@@ -463,6 +489,13 @@ ul ul { padding-inline-start: 0.875rem; }
 .tree-state { margin: 0.2rem 0 0.2rem 1rem; color: var(--color-muted); font-size: 0.72rem; }
 
 .detail-panel { padding: 1rem; overflow: hidden; }
+.table-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
 .table-context h2 {
   margin: 0.15rem 0 0;
   font-family: var(--font-outlier);
@@ -470,6 +503,19 @@ ul ul { padding-inline-start: 0.875rem; }
   color: var(--color-ink);
   overflow-wrap: anywhere;
 }
+.open-sql-btn {
+  min-height: 1.9rem;
+  height: 1.9rem;
+  padding: 0 0.75rem;
+  border: var(--rule-hair) solid var(--color-ink);
+  border-radius: var(--radius-input);
+  background: var(--color-ink);
+  color: #ffffff;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+.open-sql-btn:hover { background: #27272a; border-color: #27272a; }
 .detail-empty { display: grid; min-height: 16rem; place-items: center; text-align: center; font-size: var(--text-sm); }
 .empty, .runtime-state { color: var(--color-muted); font-size: var(--text-sm); }
 

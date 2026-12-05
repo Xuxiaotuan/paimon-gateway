@@ -1,14 +1,16 @@
 package com.company.paimon.queryserver.sql
 
-import com.company.paimon.queryserver.plan.{OutputField, PhysicalQuery, TableRef}
+import com.company.paimon.queryserver.plan.{AggOp, AggregatePlan, AggregateSpec, OutputField, PhysicalQuery, SortSpec, TableRef}
 import com.company.paimon.queryserver.protocol.{EngineError, QueryIdentity, QueryRequest}
 import org.apache.calcite.avatica.util.Casing
-import org.apache.calcite.rel.RelNode
-import org.apache.calcite.rel.logical.{LogicalFilter, LogicalProject, LogicalSort, LogicalTableScan}
+import org.apache.calcite.rel.{RelFieldCollation, RelNode}
+import org.apache.calcite.rel.core.AggregateCall
+import org.apache.calcite.rel.logical.{LogicalAggregate, LogicalFilter, LogicalProject, LogicalSort, LogicalTableScan}
 import org.apache.calcite.rex.{RexInputRef, RexLiteral, RexNode, RexVisitorImpl}
 import org.apache.calcite.sql.{SqlCall, SqlIdentifier, SqlKind, SqlNode, SqlNodeList, SqlNumericLiteral, SqlOrderBy, SqlSelect}
 import org.apache.calcite.sql.parser.{SqlParseException, SqlParser}
 import org.apache.calcite.tools.{Frameworks, RelConversionException, ValidationException}
+import org.apache.paimon.types.{DataType, DataTypes}
 
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -43,7 +45,9 @@ final class SqlPlanner(metadataProvider: TableMetadataProvider, maxSqlBytes: Int
         filter = lowered.filter,
         requiredSourceFields = lowered.requiredSourceFields,
         limit = lowered.limit,
-        requestedSnapshot = request.snapshot)
+        requestedSnapshot = request.snapshot,
+        orderBy = lowered.orderBy,
+        aggregate = lowered.aggregate)
     }
   }
 
@@ -60,8 +64,11 @@ final class SqlPlanner(metadataProvider: TableMetadataProvider, maxSqlBytes: Int
     if (SqlLexical.endsWithLimitAll(sql)) Left(EngineError.unsupportedSql("LIMIT ALL is not supported"))
     else {
       val selected = statement match {
-        case select: SqlSelect => Right(select -> request.limits.maxRows)
-        case orderBy: SqlOrderBy => inspectLimit(orderBy, request.limits.maxRows)
+        case select: SqlSelect =>
+          if (select.isDistinct) Left(EngineError.unsupportedSql("SELECT DISTINCT is not supported"))
+          else if (select.getHaving != null) Left(EngineError.unsupportedSql("HAVING is not supported"))
+          else Right(select -> request.limits.maxRows)
+        case orderBy: SqlOrderBy => inspectOrderAndLimit(orderBy, request.limits.maxRows)
         case _ => Left(EngineError.unsupportedSql("Only a read-only SELECT query is supported"))
       }
 
@@ -72,11 +79,15 @@ final class SqlPlanner(metadataProvider: TableMetadataProvider, maxSqlBytes: Int
     }
   }
 
-  private def inspectLimit(orderBy: SqlOrderBy, maximum: Int): Either[EngineError, (SqlSelect, Int)] = {
-    val validShape = orderBy.orderList != null && orderBy.orderList.isEmpty && orderBy.offset == null
-    if (!validShape) Left(EngineError.unsupportedSql("ORDER BY and OFFSET are not supported"))
-    else orderBy.query match {
-      case select: SqlSelect => literalLimit(orderBy.fetch, maximum).map(select -> _)
+  private def inspectOrderAndLimit(orderBy: SqlOrderBy, maximum: Int): Either[EngineError, (SqlSelect, Int)] = {
+    if (orderBy.offset != null) {
+      Left(EngineError.unsupportedSql("OFFSET is not supported"))
+    } else orderBy.query match {
+      case select: SqlSelect =>
+        if (select.isDistinct) Left(EngineError.unsupportedSql("SELECT DISTINCT is not supported"))
+        else if (select.getHaving != null) Left(EngineError.unsupportedSql("HAVING is not supported"))
+        else if (orderBy.fetch == null) Right(select -> maximum)
+        else literalLimit(orderBy.fetch, maximum).map(select -> _)
       case _ => Left(EngineError.unsupportedSql("Only a single SELECT query is supported"))
     }
   }
@@ -164,20 +175,187 @@ final class SqlPlanner(metadataProvider: TableMetadataProvider, maxSqlBytes: Int
       for {
         _ <- state.scan.toRight(EngineError.unsupportedSql("Exactly one table scan is required"))
         limit <- effectiveLimit(state.limit, inspectedLimit)
-        outputFields <- outputFields(state.project, table)
-      } yield {
-        val required = (outputFields.map(_.sourceIndex) ++ state.filter.toVector.flatMap(inputRefs)).distinct.sorted
-        LoweredQuery(outputFields, state.filter, required, limit)
+        result <- state.aggregate match {
+          case Some(agg) => lowerAggregate(state, agg, table, limit)
+          case None      => lowerPlain(state, table, limit)
+        }
+      } yield result
+    }
+  }
+
+  private def lowerPlain(
+      state: LoweringState,
+      table: ResolvedTable,
+      limit: Int): Either[EngineError, LoweredQuery] = {
+    val sourceFields = table.rowType.getFields.asScala.toVector
+    for {
+      midMapping <- state.preProject match {
+        case Some(proj) => directRefMapping(proj, sourceFields.size)
+        case None       => Right(sourceFields.indices.toVector)
       }
+      outFields <- state.topProject match {
+        case Some(proj) =>
+          val names = proj.getRowType.getFieldNames.asScala.toVector
+          directRefMapping(proj, midMapping.size).map { topRefs =>
+            names.zip(topRefs).map { case (name, midIdx) =>
+              val srcIdx = midMapping(midIdx)
+              OutputField(name, sourceFields(srcIdx).`type`(), srcIdx)
+            }
+          }
+        case None =>
+          state.preProject match {
+            case Some(proj) =>
+              val names = proj.getRowType.getFieldNames.asScala.toVector
+              Right(names.zip(midMapping).map { case (name, srcIdx) =>
+                OutputField(name, sourceFields(srcIdx).`type`(), srcIdx)
+              })
+            case None =>
+              Right(sourceFields.zipWithIndex.map { case (field, idx) =>
+                OutputField(field.name(), field.`type`(), idx)
+              })
+          }
+      }
+      orderBy <- extractSortSpecs(state.sort, idx => midMapping(idx))
+    } yield {
+      val required = (outFields.map(_.sourceIndex) ++
+        state.filter.toVector.flatMap(inputRefs) ++
+        orderBy.map(_.fieldIndex)).distinct.sorted
+      LoweredQuery(outFields, state.filter, required, limit, orderBy, None)
+    }
+  }
+
+  private def lowerAggregate(
+      state: LoweringState,
+      agg: LogicalAggregate,
+      table: ResolvedTable,
+      limit: Int): Either[EngineError, LoweredQuery] = {
+    if (agg.getGroupSets.size() != 1) {
+      return Left(EngineError.unsupportedSql("GROUPING SETS, ROLLUP, and CUBE are not supported"))
+    }
+    val sourceFields = table.rowType.getFields.asScala.toVector
+    for {
+      inputMap <- state.preProject match {
+        case Some(proj) => directRefMapping(proj, sourceFields.size)
+        case None       => Right(sourceFields.indices.toVector)
+      }
+      groupBySourceIndexes = agg.getGroupSet.asList().asScala.toVector.map(i => inputMap(i.intValue()))
+      aggCalls <- sequence(agg.getAggCallList.asScala.toVector.zipWithIndex.map { case (call, idx) =>
+        lowerAggCall(call, inputMap, sourceFields, agg.getRowType.getFieldNames.get(groupBySourceIndexes.size + idx))
+      })
+      aggOutputFields = groupBySourceIndexes.zipWithIndex.map { case (srcIdx, pos) =>
+        val name = agg.getRowType.getFieldNames.get(pos)
+        OutputField(name, sourceFields(srcIdx).`type`(), pos)
+      } ++ aggCalls.zipWithIndex.map { case (spec, idx) =>
+        OutputField(spec.name, spec.outputType, groupBySourceIndexes.size + idx)
+      }
+      finalOutputFields <- state.topProject match {
+        case Some(proj) =>
+          val names = proj.getRowType.getFieldNames.asScala.toVector
+          directRefMapping(proj, aggOutputFields.size).map { refs =>
+            names.zip(refs).map { case (name, aggIdx) =>
+              val base = aggOutputFields(aggIdx)
+              OutputField(name, base.logicalType, aggIdx)
+            }
+          }
+        case None => Right(aggOutputFields)
+      }
+      // Sort on post-aggregate fields (if topProject sits below sort, map through topProject)
+      orderBy <- extractSortSpecs(state.sort, idx => idx)
+    } yield {
+      val aggSources = groupBySourceIndexes ++ aggCalls.flatMap(_.sourceIndex)
+      val rawRequired = (aggSources ++ state.filter.toVector.flatMap(inputRefs)).distinct.sorted
+      val required = if (rawRequired.isEmpty && sourceFields.nonEmpty) Vector(0) else rawRequired
+      LoweredQuery(
+        outputFields = finalOutputFields,
+        filter = state.filter,
+        requiredSourceFields = required,
+        limit = limit,
+        orderBy = orderBy,
+        aggregate = Some(AggregatePlan(groupBySourceIndexes, aggCalls)))
+    }
+  }
+
+  private def lowerAggCall(
+      call: AggregateCall,
+      inputMap: Vector[Int],
+      sourceFields: Vector[org.apache.paimon.types.DataField],
+      name: String): Either[EngineError, AggregateSpec] = {
+    if (call.isDistinct || call.filterArg >= 0 || call.hasCollation) {
+      return Left(EngineError.unsupportedSql("DISTINCT, FILTER, or WITHIN GROUP aggregates are not supported"))
+    }
+    val args = call.getArgList.asScala.toVector.map(_.intValue())
+    call.getAggregation.getKind match {
+      case SqlKind.COUNT if args.isEmpty =>
+        Right(AggregateSpec(AggOp.CountStar, None, name, DataTypes.BIGINT().notNull()))
+      case SqlKind.COUNT if args.size == 1 =>
+        Right(AggregateSpec(AggOp.CountCol, Some(inputMap(args.head)), name, DataTypes.BIGINT().notNull()))
+      case SqlKind.SUM if args.size == 1 =>
+        val srcIdx = inputMap(args.head)
+        val outType = sumOutputType(sourceFields(srcIdx).`type`())
+        outType.map(t => AggregateSpec(AggOp.Sum, Some(srcIdx), name, t))
+      case SqlKind.MIN if args.size == 1 =>
+        val srcIdx = inputMap(args.head)
+        Right(AggregateSpec(AggOp.Min, Some(srcIdx), name, sourceFields(srcIdx).`type`().nullable()))
+      case SqlKind.MAX if args.size == 1 =>
+        val srcIdx = inputMap(args.head)
+        Right(AggregateSpec(AggOp.Max, Some(srcIdx), name, sourceFields(srcIdx).`type`().nullable()))
+      case other =>
+        Left(EngineError.unsupportedSql(s"Unsupported aggregate function: $other"))
+    }
+  }
+
+  private def sumOutputType(inputType: DataType): Either[EngineError, DataType] =
+    inputType.getTypeRoot match {
+      case org.apache.paimon.types.DataTypeRoot.TINYINT |
+           org.apache.paimon.types.DataTypeRoot.SMALLINT |
+           org.apache.paimon.types.DataTypeRoot.INTEGER |
+           org.apache.paimon.types.DataTypeRoot.BIGINT =>
+        Right(DataTypes.BIGINT())
+      case org.apache.paimon.types.DataTypeRoot.FLOAT |
+           org.apache.paimon.types.DataTypeRoot.DOUBLE =>
+        Right(DataTypes.DOUBLE())
+      case org.apache.paimon.types.DataTypeRoot.DECIMAL =>
+        Right(inputType.nullable())
+      case _ =>
+        Left(EngineError.unsupportedSql(s"SUM is not supported on type ${inputType.asSQLString}"))
+    }
+
+  private def extractSortSpecs(
+      sortOpt: Option[LogicalSort],
+      indexMapper: Int => Int): Either[EngineError, Vector[SortSpec]] =
+    sortOpt match {
+      case None => Right(Vector.empty)
+      case Some(sort) =>
+        val collations = sort.collation.getFieldCollations.asScala.toVector
+        Right(collations.map { fc =>
+          val asc = fc.direction != RelFieldCollation.Direction.DESCENDING &&
+            fc.direction != RelFieldCollation.Direction.STRICTLY_DESCENDING
+          val nullsFirst = fc.nullDirection == RelFieldCollation.NullDirection.FIRST
+          SortSpec(indexMapper(fc.getFieldIndex), asc, nullsFirst)
+        })
+    }
+
+  private def directRefMapping(project: LogicalProject, inputSize: Int): Either[EngineError, Vector[Int]] = {
+    val indexes = project.getProjects.asScala.toVector.map {
+      case input: RexInputRef => Right(input.getIndex)
+      case _                  => Left(EngineError.unsupportedSql("Only direct column projections are supported"))
+    }
+    sequence(indexes).flatMap { refs =>
+      if (refs.exists(i => i < 0 || i >= inputSize)) Left(EngineError.internal("Projection source index is invalid"))
+      else Right(refs)
     }
   }
 
   private def walk(rel: RelNode, state: LoweringState): Either[EngineError, LoweringState] = {
     if (rel.getClass == classOf[LogicalProject]) {
-      if (state.project.nonEmpty) Left(EngineError.unsupportedSql("Multiple projection nodes are not supported"))
-      else {
-        val project = rel.asInstanceOf[LogicalProject]
-        walk(project.getInput, state.copy(project = Some(project)))
+      val project = rel.asInstanceOf[LogicalProject]
+      if (state.sort.isEmpty && state.aggregate.isEmpty && state.topProject.isEmpty) {
+        // Could be the sole project or a project above sort/aggregate
+        walk(project.getInput, state.copy(topProject = Some(project)))
+      } else if (state.preProject.isEmpty && state.filter.isEmpty) {
+        walk(project.getInput, state.copy(preProject = Some(project)))
+      } else {
+        Left(EngineError.unsupportedSql("Multiple projection nodes are not supported"))
       }
     } else if (rel.getClass == classOf[LogicalFilter]) {
       if (state.filter.nonEmpty) Left(EngineError.unsupportedSql("Multiple filter nodes are not supported"))
@@ -186,13 +364,28 @@ final class SqlPlanner(metadataProvider: TableMetadataProvider, maxSqlBytes: Int
         walk(filter.getInput, state.copy(filter = Some(filter.getCondition)))
       }
     } else if (rel.getClass == classOf[LogicalSort]) {
-      if (state.limit.nonEmpty) Left(EngineError.unsupportedSql("Multiple limit nodes are not supported"))
+      if (state.sort.nonEmpty) Left(EngineError.unsupportedSql("Multiple sort/limit nodes are not supported"))
       else {
         val sort = rel.asInstanceOf[LogicalSort]
-        val literalFetch = Option(sort.fetch).collect { case literal: RexLiteral => RexLiteral.intValue(literal) }
-        if (!sort.collation.getFieldCollations.isEmpty || sort.offset != null || literalFetch.isEmpty) {
-          Left(EngineError.unsupportedSql("Sort is supported only as a literal LIMIT without ordering or offset"))
-        } else walk(sort.getInput, state.copy(limit = literalFetch))
+        if (sort.offset != null) {
+          Left(EngineError.unsupportedSql("OFFSET is not supported"))
+        } else {
+          val literalFetch = Option(sort.fetch).collect { case literal: RexLiteral => RexLiteral.intValue(literal) }
+          if (sort.fetch != null && literalFetch.isEmpty) {
+            Left(EngineError.unsupportedSql("LIMIT must be a literal integer"))
+          } else {
+            // If we already recorded a single project above sort, keep it as topProject;
+            // otherwise any project below sort becomes preProject.
+            walk(sort.getInput, state.copy(sort = Some(sort), limit = literalFetch))
+          }
+        }
+      }
+    } else if (rel.getClass == classOf[LogicalAggregate]) {
+      if (state.aggregate.nonEmpty) Left(EngineError.unsupportedSql("Multiple aggregate nodes are not supported"))
+      else if (state.filter.nonEmpty) Left(EngineError.unsupportedSql("HAVING filter is not supported"))
+      else {
+        val agg = rel.asInstanceOf[LogicalAggregate]
+        walk(agg.getInput, state.copy(aggregate = Some(agg)))
       }
     } else if (rel.getClass == classOf[LogicalTableScan]) {
       if (state.scan.nonEmpty || !rel.getInputs.isEmpty) Left(EngineError.unsupportedSql("Exactly one table scan is required"))
@@ -208,29 +401,6 @@ final class SqlPlanner(metadataProvider: TableMetadataProvider, maxSqlBytes: Int
       case None                                   => Right(inspectedLimit)
       case _                                      => Left(EngineError.unsupportedSql("Validated LIMIT changed during lowering"))
     }
-
-  private def outputFields(project: Option[LogicalProject], table: ResolvedTable): Either[EngineError, Vector[OutputField]] = {
-    val sourceFields = table.rowType.getFields.asScala.toVector
-    project match {
-      case None => Right(sourceFields.zipWithIndex.map { case (field, index) =>
-          OutputField(field.name(), field.`type`(), index)
-        })
-      case Some(logicalProject) =>
-        val names = logicalProject.getRowType.getFieldNames.asScala.toVector
-        val indexes = logicalProject.getProjects.asScala.toVector.map {
-          case input: RexInputRef => Right(input.getIndex)
-          case _                  => Left(EngineError.unsupportedSql("Only direct column projections are supported"))
-        }
-        sequence(indexes).flatMap { sourceIndexes =>
-          if (sourceIndexes.exists(index => index < 0 || index >= sourceFields.size)) {
-            Left(EngineError.internal("Projection source index is invalid"))
-          } else Right(names.zip(sourceIndexes).map { case (name, sourceIndex) =>
-            val source = sourceFields(sourceIndex)
-            OutputField(name, source.`type`(), sourceIndex)
-          })
-        }
-    }
-  }
 
   private def inputRefs(node: RexNode): Vector[Int] = {
     val indexes = Vector.newBuilder[Int]
@@ -250,21 +420,25 @@ final class SqlPlanner(metadataProvider: TableMetadataProvider, maxSqlBytes: Int
         next <- value
       } yield accumulated :+ next
     }
-
 }
 
 private object SqlPlannerInternals {
   final case class InspectedQuery(table: TableRef, limit: Int)
   final case class LoweringState(
-      project: Option[LogicalProject] = None,
+      topProject: Option[LogicalProject] = None,
+      preProject: Option[LogicalProject] = None,
       filter: Option[RexNode] = None,
       scan: Option[LogicalTableScan] = None,
+      sort: Option[LogicalSort] = None,
+      aggregate: Option[LogicalAggregate] = None,
       limit: Option[Int] = None)
   final case class LoweredQuery(
       outputFields: Vector[OutputField],
       filter: Option[RexNode],
       requiredSourceFields: Vector[Int],
-      limit: Int)
+      limit: Int,
+      orderBy: Vector[SortSpec],
+      aggregate: Option[AggregatePlan])
 }
 
 private object SqlLexical {

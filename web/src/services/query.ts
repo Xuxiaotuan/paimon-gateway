@@ -12,6 +12,7 @@ export interface SubmitQuery {
   schema: string
   sql: string
   exportFormat: ExportFormat
+  snapshot?: number
 }
 
 export interface QueryStatusResult {
@@ -337,8 +338,21 @@ export function createQueryClient(fetcher: AuthenticatedFetch, absoluteFetcher: 
     return parseGrant(await responseJson(response))
   }
 
+  function normalizeDownloadUrl(downloadUrl: string): string {
+    if (typeof window === 'undefined' || !window.location?.origin) return downloadUrl
+    try {
+      const parsed = new URL(downloadUrl, window.location.origin)
+      if (parsed.pathname.endsWith('/api/query-results/download') && parsed.origin !== window.location.origin) {
+        return `${window.location.origin}${parsed.pathname}${parsed.search}`
+      }
+    } catch {
+      // fall back to original URL
+    }
+    return downloadUrl
+  }
+
   async function download(downloadUrl: string, signal: AbortSignal): Promise<Response> {
-    const response = await absoluteFetcher(downloadUrl, { signal })
+    const response = await absoluteFetcher(normalizeDownloadUrl(downloadUrl), { signal })
     if (!response.ok) {
       throw await apiError(response)
     }

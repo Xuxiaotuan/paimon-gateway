@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pekko-query-server
+  namespace: paimon-gateway
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+      imagePullSecrets:
+        - name: xxt-harbor-pull
+      containers:
+        - name: pekko-query-server
+          env:
+            - name: HADOOP_USER_NAME
+              value: "paimon"
+            - name: PEKKO_QUERY_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: paimon-gateway-secrets
+                  key: pekko-service-token
+            - name: PAIMON_JDBC_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bigdata-lab-paimon-credentials
+                  key: jdbc-user
+            - name: PAIMON_JDBC_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bigdata-lab-paimon-credentials
+                  key: jdbc-password
+            - name: RUSTFS_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bigdata-lab-paimon-credentials
+                  key: rustfs-access-key
+            - name: RUSTFS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bigdata-lab-paimon-credentials
+                  key: rustfs-secret-key
+          volumeMounts:
+            - name: config
+              mountPath: /etc/paimon-query/application-prod.conf
+              subPath: application-prod.conf
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: warehouse
+              $patch: delete
+      volumes:
+        - name: config
+          configMap:
+            name: paimon-query-server-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: warehouse
+          $patch: delete

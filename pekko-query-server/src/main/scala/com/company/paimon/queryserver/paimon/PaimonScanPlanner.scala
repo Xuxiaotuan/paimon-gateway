@@ -62,10 +62,14 @@ final class PaimonScanPlanner(registry: CatalogRegistry, serverMaxSplits: Int) {
   }
 
   private def deriveOutputIndexes(query: PhysicalQuery): Either[EngineError, Vector[Int]] = {
-    val bySource = query.requiredSourceFields.zipWithIndex.toMap
-    val indexes = query.outputFields.map(field => bySource.get(field.sourceIndex))
-    if (indexes.exists(_.isEmpty)) Left(EngineError.internal("Output source index is missing from required indexes"))
-    else Right(indexes.flatten)
+    if (query.aggregate.isDefined) {
+      Right(query.outputFields.indices.toVector)
+    } else {
+      val bySource = query.requiredSourceFields.zipWithIndex.toMap
+      val indexes = query.outputFields.map(field => bySource.get(field.sourceIndex))
+      if (indexes.exists(_.isEmpty)) Left(EngineError.internal("Output source index is missing from required indexes"))
+      else Right(indexes.flatten)
+    }
   }
 
   private def selectSnapshot(table: Table, requested: Option[Long]): Either[EngineError, Option[Long]] = requested match {
@@ -128,7 +132,9 @@ final class PaimonScanPlanner(registry: CatalogRegistry, serverMaxSplits: Int) {
         "scan.snapshot-id" -> snapshotId.toString).asJava)
       var readBuilder: ReadBuilder = pinnedTable.newReadBuilder().withProjection(query.requiredSourceFields.toArray)
       pushdown.foreach(predicate => readBuilder = readBuilder.withFilter(predicate))
-      if (compiledPredicate.isEmpty) readBuilder = readBuilder.withLimit(query.limit + 1)
+      if (compiledPredicate.isEmpty && query.orderBy.isEmpty && query.aggregate.isEmpty) {
+        readBuilder = readBuilder.withLimit(query.limit + 1)
+      }
       val readType = readBuilder.readType()
       val splits = readBuilder.newScan().plan().splits().asScala.toVector
       if (splits.size > splitCap) {

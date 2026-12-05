@@ -45,7 +45,8 @@ final case class ServerSettings(
     maxActiveQueries: Int,
     maxResultBytes: Long = 2097152L,
     catalogs: Vector[CatalogSettings] = Vector.empty,
-    e2eReadHook: E2eReadHookSettings = E2eReadHookSettings.Disabled) {
+    e2eReadHook: E2eReadHookSettings = E2eReadHookSettings.Disabled,
+    consumerLeaseEnabled: Boolean = false) {
   override def toString: String =
     s"ServerSettings(internalHost=$internalHost, internalPort=$internalPort, serviceToken=<redacted>, " +
       s"maxRequestBytes=$maxRequestBytes, maxRows=$maxRows, maxTimeoutMillis=$maxTimeoutMillis, " +
@@ -71,7 +72,8 @@ object ServerSettings {
       maxActiveQueries = server.getInt("max-active-queries"),
       maxResultBytes = server.getBytes("max-result-bytes"),
       catalogs = readCatalogs(server),
-      e2eReadHook = readE2eReadHook(server))
+      e2eReadHook = readE2eReadHook(server),
+      consumerLeaseEnabled = server.hasPath("consumer-lease-enabled") && server.getBoolean("consumer-lease-enabled"))
     validate(settings)
     settings
   }

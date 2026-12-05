@@ -15,7 +15,8 @@ public record QuerySubmission(
         String exportFormat,
         String originalSql,
         UUID queryId,
-        Integer maxRowsOverride) {
+        Integer maxRowsOverride,
+        Long requestedSnapshot) {
 
     public QuerySubmission {
         requireText(tenantId, "tenantId");
@@ -31,6 +32,26 @@ public record QuerySubmission(
         if (maxRowsOverride != null && maxRowsOverride < 1) {
             throw new IllegalArgumentException("maxRowsOverride must be positive");
         }
+        if (requestedSnapshot != null && requestedSnapshot < 1L) {
+            throw new IllegalArgumentException("requestedSnapshot must be positive");
+        }
+    }
+
+    public QuerySubmission(
+            String tenantId,
+            String requesterId,
+            String intent,
+            String policySnapshot,
+            String idempotencyKey,
+            String catalog,
+            String schema,
+            String sql,
+            String exportFormat,
+            String originalSql,
+            UUID queryId,
+            Integer maxRowsOverride) {
+        this(tenantId, requesterId, intent, policySnapshot, idempotencyKey, catalog, schema, sql,
+                exportFormat, originalSql, queryId, maxRowsOverride, null);
     }
 
     public QuerySubmission(

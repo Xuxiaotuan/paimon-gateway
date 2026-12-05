@@ -29,6 +29,51 @@ export interface RuntimeReady {
   expiresAt?: string
 }
 
+export interface SnapshotSummary {
+  snapshotId: number
+  commitKind: string
+  commitTimeMillis: number
+  totalRecordCount?: number
+  deltaRecordCount?: number
+  commitUser: string
+}
+
+export interface TagSummary {
+  tagName: string
+  snapshotId: number
+  commitTimeMillis: number
+}
+
+export interface ConsumerSummary {
+  consumerId: string
+  nextSnapshotId: number
+}
+
+export interface TableInspectionReport {
+  catalog: string
+  database: string
+  table: string
+  primaryKeys: string[]
+  partitionKeys: string[]
+  bucketCount: number
+  deletionVectorsEnabled: boolean
+  changelogProducer: string
+  mergeEngine: string
+  latestSnapshotId?: number
+  snapshotCount: number
+  totalFileCount: number
+  l0FileCount: number
+  totalSizeBytes: number
+  dvBoundFileCount: number
+  rawConvertibleSplits: number
+  totalSplits: number
+  healthStatus: string
+  healthHints: string[]
+  recentSnapshots: SnapshotSummary[]
+  tags: TagSummary[]
+  consumers: ConsumerSummary[]
+}
+
 type RuntimeResult = RuntimePending | RuntimeReady
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -143,5 +188,16 @@ export function createMetadataClient(fetcher: AuthenticatedFetch) {
     ) as Promise<RuntimeReady>
   }
 
-  return { catalogs, schemas, tables, pollRuntime }
+  async function inspect(
+    catalog: string,
+    schema: string,
+    table: string,
+    signal: AbortSignal,
+  ): Promise<TableInspectionReport> {
+    const path = `/api/metadata/${segment(catalog)}/${segment(schema)}/${segment(table)}/inspect`
+    const response = await fetcher(path, { signal })
+    return await responseJson(response) as TableInspectionReport
+  }
+
+  return { catalogs, schemas, tables, pollRuntime, inspect }
 }

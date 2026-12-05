@@ -89,7 +89,10 @@ public final class QueryController {
                     request.schema(),
                     analysis.rewrittenSql(),
                     request.exportFormat(),
-                    request.sql()));
+                    request.sql(),
+                    null,
+                    null,
+                    request.snapshot()));
             return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of("queryId", job.queryId()));
         } catch (QuerySubmissionConflictException exception) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, exception.getMessage(), exception);
@@ -100,7 +103,10 @@ public final class QueryController {
     }
 
     public record SubmitQueryRequest(
-            String intent, String catalog, String schema, String sql, String exportFormat) {
+            String intent, String catalog, String schema, String sql, String exportFormat, Long snapshot) {
+        public SubmitQueryRequest(String intent, String catalog, String schema, String sql, String exportFormat) {
+            this(intent, catalog, schema, sql, exportFormat, null);
+        }
     }
 
     private static void validateRequest(SubmitQueryRequest request) {

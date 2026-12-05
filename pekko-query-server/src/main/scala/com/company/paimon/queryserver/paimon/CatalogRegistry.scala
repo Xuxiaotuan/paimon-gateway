@@ -28,6 +28,10 @@ final class CatalogRegistry private (catalogs: Map[String, Catalog])
       }
   }
 
+  def catalog(alias: String): Either[EngineError, Catalog] =
+    Option(alias).map(CatalogRegistry.canonicalAlias).flatMap(catalogs.get)
+      .toRight(EngineError.catalogUnavailable("The requested catalog alias is not configured"))
+
   override def resolve(ref: TableRef): Either[EngineError, ResolvedTable] =
     table(ref).flatMap { value =>
       try Right(ResolvedTable(ref, value.rowType()))

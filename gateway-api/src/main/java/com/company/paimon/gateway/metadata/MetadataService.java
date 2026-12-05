@@ -18,24 +18,31 @@ public final class MetadataService {
     private final GravitinoClient gravitinoClient;
     private final TenantPolicyResolver policyResolver;
     private final MetadataCache filteredCache;
+    private final boolean policyFallback;
 
     @Autowired
     public MetadataService(
             GravitinoClient gravitinoClient,
             TenantPolicyResolver policyResolver,
             @Value("${metadata.cache.max-size:256}") int cacheMaxSize,
-            @Value("${metadata.cache.ttl:PT5M}") java.time.Duration cacheTtl) {
-        this(gravitinoClient, policyResolver, new MetadataCache(cacheMaxSize, cacheTtl, java.time.Clock.systemUTC()));
+            @Value("${metadata.cache.ttl:PT5M}") java.time.Duration cacheTtl,
+            @Value("${metadata.policy-fallback:false}") boolean policyFallback) {
+        this(gravitinoClient, policyResolver, new MetadataCache(cacheMaxSize, cacheTtl, java.time.Clock.systemUTC()), policyFallback);
     }
 
     MetadataService(GravitinoClient gravitinoClient, TenantPolicyResolver policyResolver) {
-        this(gravitinoClient, policyResolver, new MetadataCache(256, java.time.Duration.ofMinutes(5), java.time.Clock.systemUTC()));
+        this(gravitinoClient, policyResolver, new MetadataCache(256, java.time.Duration.ofMinutes(5), java.time.Clock.systemUTC()), false);
     }
 
     MetadataService(GravitinoClient gravitinoClient, TenantPolicyResolver policyResolver, MetadataCache filteredCache) {
+        this(gravitinoClient, policyResolver, filteredCache, false);
+    }
+
+    MetadataService(GravitinoClient gravitinoClient, TenantPolicyResolver policyResolver, MetadataCache filteredCache, boolean policyFallback) {
         this.gravitinoClient = Objects.requireNonNull(gravitinoClient, "gravitinoClient");
         this.policyResolver = Objects.requireNonNull(policyResolver, "policyResolver");
         this.filteredCache = Objects.requireNonNull(filteredCache, "filteredCache");
+        this.policyFallback = policyFallback;
     }
 
     public List<Catalog> catalogs(String tenantId) {
@@ -44,10 +51,15 @@ public final class MetadataService {
             return List.of();
         }
         CacheKey cacheKey = new CacheKey(tenantId, scope.cacheScope(), "catalogs");
-        return cached(cacheKey, () -> gravitinoClient.listCatalogs().stream()
-                .filter(scope::allowsCatalog)
-                .map(Catalog::new)
-                .toList());
+        return cached(cacheKey, () -> {
+            List<String> discovered = safeDiscover(() -> gravitinoClient.listCatalogs());
+            java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
+            discovered.stream().filter(scope::allowsCatalog).forEach(merged::add);
+            if (policyFallback) {
+                scope.tables().stream().map(QualifiedTable::catalog).distinct().sorted().forEach(merged::add);
+            }
+            return merged.stream().map(Catalog::new).toList();
+        });
     }
 
     public List<Schema> schemas(String tenantId, String catalog) {
@@ -56,10 +68,20 @@ public final class MetadataService {
             return List.of();
         }
         CacheKey cacheKey = new CacheKey(tenantId, scope.cacheScope(), "schemas:" + catalog);
-        return cached(cacheKey, () -> gravitinoClient.listSchemas(catalog).stream()
-                .filter(schema -> scope.allowsSchema(catalog, schema))
-                .map(Schema::new)
-                .toList());
+        return cached(cacheKey, () -> {
+            List<String> discovered = safeDiscover(() -> gravitinoClient.listSchemas(catalog));
+            java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
+            discovered.stream().filter(schema -> scope.allowsSchema(catalog, schema)).forEach(merged::add);
+            if (policyFallback) {
+                scope.tables().stream()
+                        .filter(t -> t.catalog().equalsIgnoreCase(catalog))
+                        .map(QualifiedTable::schema)
+                        .distinct()
+                        .sorted()
+                        .forEach(merged::add);
+            }
+            return merged.stream().map(Schema::new).toList();
+        });
     }
 
     public List<Table> tables(String tenantId, String catalog, String schema) {
@@ -68,10 +90,31 @@ public final class MetadataService {
             return List.of();
         }
         CacheKey cacheKey = new CacheKey(tenantId, scope.cacheScope(), "tables:" + catalog + ":" + schema);
-        return cached(cacheKey, () -> gravitinoClient.listTables(catalog, schema).stream()
-                .filter(table -> scope.allowsTable(catalog, schema, table))
-                .map(Table::new)
-                .toList());
+        return cached(cacheKey, () -> {
+            List<String> discovered = safeDiscover(() -> gravitinoClient.listTables(catalog, schema));
+            java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
+            discovered.stream().filter(table -> scope.allowsTable(catalog, schema, table)).forEach(merged::add);
+            if (policyFallback) {
+                scope.tables().stream()
+                        .filter(t -> t.catalog().equalsIgnoreCase(catalog) && t.schema().equalsIgnoreCase(schema))
+                        .map(QualifiedTable::table)
+                        .distinct()
+                        .sorted()
+                        .forEach(merged::add);
+            }
+            return merged.stream().map(Table::new).toList();
+        });
+    }
+
+    private List<String> safeDiscover(java.util.function.Supplier<List<String>> call) {
+        if (!policyFallback) {
+            return call.get();
+        }
+        try {
+            return call.get();
+        } catch (RuntimeException ignored) {
+            return List.of();
+        }
     }
 
     @SuppressWarnings("unchecked")

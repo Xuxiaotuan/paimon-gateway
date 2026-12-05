@@ -313,7 +313,8 @@ public final class QuerySubmissionService {
                 0, ANALYZING, submission.intent(), submission.requesterId(), submission.tenantId(),
                 submission.policySnapshot(), submission.catalog(), submission.schema(), submission.sql(), null, now, now,
                 submission.exportFormat(), submission.maxRowsOverride(),
-                executionRouter.backendForIntent(submission.intent()));
+                executionRouter.backendForIntent(submission.intent()),
+                submission.requestedSnapshot());
         QueryAuditService.SqlFingerprint fingerprint = QueryAuditService.fingerprint(submission.originalSql());
         QueryJobStore.SubmissionClaim claim = store.claimSubmission(
                 analyzing,

@@ -74,9 +74,28 @@ object PaimonSplitSource {
   private val OpenFailure = EngineError.internal("Paimon split reader could not be opened")
   private val ReadFailure = EngineError.internal("Paimon split reader could not read data")
   private val CloseFailure = EngineError.internal("Paimon split reader could not be closed")
+  private val SnapshotExpiredFailure =
+    EngineError.snapshotExpired("The pinned snapshot or its data files have expired")
 
   private def wrapped(error: EngineError): EngineExecutionException =
     new EngineExecutionException(error)
+
+  private[queryserver] def isSnapshotExpired(error: Throwable): Boolean = {
+    var current = error
+    while (current != null) {
+      val name = current.getClass.getName
+      val msg = Option(current.getMessage).getOrElse("")
+      if (current.isInstanceOf[java.io.FileNotFoundException]
+        || current.isInstanceOf[org.apache.paimon.utils.SnapshotNotExistException]
+        || name.contains("NoSuchKey")
+        || msg.contains("NoSuchKey")
+        || msg.contains("404 Not Found")) {
+        return true
+      }
+      current = current.getCause
+    }
+    false
+  }
 
   private final class ReaderAcquisition(builder: ReadBuilder, tracker: ReaderTracker) {
     private val builderLock = new Object
@@ -111,8 +130,8 @@ object PaimonSplitSource {
         new SplitResource(reader, rowType, lease)
       } catch {
         case failure: EngineExecutionException => throw failure
-        case NonFatal(_) =>
-          val failure = wrapped(OpenFailure)
+        case NonFatal(cause) =>
+          val failure = wrapped(if (isSnapshotExpired(cause)) SnapshotExpiredFailure else OpenFailure)
           lease.fail(failure)
           throw failure
       }
@@ -153,7 +172,8 @@ object PaimonSplitSource {
         None
       } catch {
         case failure: EngineExecutionException => throw failure
-        case NonFatal(_)                       => throw wrapped(ReadFailure)
+        case NonFatal(cause) =>
+          throw wrapped(if (isSnapshotExpired(cause)) SnapshotExpiredFailure else ReadFailure)
       }
     }
 

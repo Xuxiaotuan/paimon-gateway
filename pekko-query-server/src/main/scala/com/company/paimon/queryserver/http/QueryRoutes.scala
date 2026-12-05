@@ -1,6 +1,8 @@
 package com.company.paimon.queryserver.http
 
 import com.company.paimon.queryserver.config.ServerSettings
+import com.company.paimon.queryserver.paimon.{TableInspectionJsonProtocol, TableInspector}
+import com.company.paimon.queryserver.plan.TableRef
 import com.company.paimon.queryserver.protocol.{EngineError, QueryError, QueryIdentity, QueryJsonProtocol, QueryRequest}
 import com.company.paimon.queryserver.runtime.{EngineExecutionException, QueryExecutor, QueryHandle, QueryRegistry, QueryReservation, ReservationResult}
 import org.apache.pekko.NotUsed
@@ -22,10 +24,12 @@ final class QueryRoutes(
     registry: QueryRegistry,
     executor: QueryExecutor,
     isReady: () => Boolean,
-    unknownFailureReporter: Option[(String, Throwable) => Unit] = None)(
+    unknownFailureReporter: Option[(String, Throwable) => Unit] = None,
+    inspector: Option[TableInspector] = None)(
     implicit system: ActorSystem,
     executionContext: ExecutionContext) {
   import QueryJsonProtocol._
+  import TableInspectionJsonProtocol._
 
   def routes: Route = Route.seal(
     handleExceptions(exceptionHandler) {
@@ -66,6 +70,46 @@ final class QueryRoutes(
                   }
                 })
             }
+          },
+          path("internal" / "v1" / "catalogs" / Segment / "databases" / Segment / "tables" / Segment / "inspect") {
+            (catalog, database, table) =>
+              get {
+                requireServiceToken {
+                  inspector match {
+                    case None =>
+                      error(StatusCodes.ServiceUnavailable, "CATALOG_UNAVAILABLE", "Table inspector is unavailable")
+                    case Some(tableInspector) =>
+                      val blockingEc = system.dispatchers.lookup(
+                        com.company.paimon.queryserver.runtime.PaimonSplitSource.BlockingDispatcher)
+                      onComplete(scala.concurrent.Future(
+                        tableInspector.inspect(TableRef(catalog, database, table)))(blockingEc)) {
+                        case Success(Right(report)) => complete(StatusCodes.OK -> report)
+                        case Success(Left(err))     => typedEngineFailure(err)
+                        case Failure(failure)       => unknownFailure(failure)
+                      }
+                  }
+                }
+              }
+          },
+          path("internal" / "v1" / "catalogs" / Segment / "databases" / Segment / "tables" / Segment / "runtime" / Segment) {
+            (catalog, database, table, kind) =>
+              get {
+                requireServiceToken {
+                  inspector match {
+                    case None =>
+                      error(StatusCodes.ServiceUnavailable, "CATALOG_UNAVAILABLE", "Table inspector is unavailable")
+                    case Some(tableInspector) =>
+                      val blockingEc = system.dispatchers.lookup(
+                        com.company.paimon.queryserver.runtime.PaimonSplitSource.BlockingDispatcher)
+                      onComplete(scala.concurrent.Future(
+                        tableInspector.runtimeMetadata(TableRef(catalog, database, table), kind))(blockingEc)) {
+                        case Success(Right(grid)) => complete(StatusCodes.OK -> grid)
+                        case Success(Left(err))   => typedEngineFailure(err)
+                        case Failure(failure)     => unknownFailure(failure)
+                      }
+                  }
+                }
+              }
           })
       }
     })
@@ -138,6 +182,7 @@ final class QueryRoutes(
     val status = failure.code match {
       case "INVALID_SQL" | "UNSUPPORTED_SQL" | "UNSUPPORTED_TYPE"        => StatusCodes.BadRequest
       case "TABLE_NOT_FOUND" | "SNAPSHOT_NOT_FOUND"                        => StatusCodes.NotFound
+      case "SNAPSHOT_EXPIRED"                                               => StatusCodes.Gone
       case "SCAN_LIMIT_EXCEEDED"                                             => StatusCodes.UnprocessableEntity
       case "OVERLOADED"                                                      => StatusCodes.TooManyRequests
       case "CATALOG_UNAVAILABLE"                                             => StatusCodes.ServiceUnavailable

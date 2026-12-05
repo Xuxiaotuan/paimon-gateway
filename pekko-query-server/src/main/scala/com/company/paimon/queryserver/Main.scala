@@ -2,7 +2,7 @@ package com.company.paimon.queryserver
 
 import com.company.paimon.queryserver.config.ServerSettings
 import com.company.paimon.queryserver.http.QueryRoutes
-import com.company.paimon.queryserver.paimon.{CatalogRegistry, PaimonScanPlanner}
+import com.company.paimon.queryserver.paimon.{CatalogRegistry, PaimonScanPlanner, TableInspector}
 import com.company.paimon.queryserver.plan.PredicateCompiler
 import com.company.paimon.queryserver.protocol.EngineError
 import com.company.paimon.queryserver.runtime.{E2eReadHook, PaimonQueryExecutor, QueryExecutor, QueryRegistry}
@@ -92,8 +92,10 @@ object Main {
           catalogs,
           new PredicateCompiler,
           new PaimonScanPlanner(catalogs, settings.maxSplits),
-          new E2eReadHook(settings.e2eReadHook))
-        Right(new InitializedQueryService(executor, catalogs))
+          new E2eReadHook(settings.e2eReadHook),
+          Some(catalogs),
+          settings.consumerLeaseEnabled)
+        Right(new InitializedQueryService(executor, catalogs, new TableInspector(catalogs)))
       } catch {
         case NonFatal(_) =>
           try catalogs.close() catch { case NonFatal(_) => () }
@@ -146,7 +148,8 @@ object Main {
             settings,
             registry,
             service.executor,
-            () => service.isReady).routes
+            () => service.isReady,
+            inspector = Some(service.inspector)).routes
           val binding =
             Http(system).newServerAt(settings.internalHost, settings.internalPort).bindFlow(Route.toFlow(routes))
           coordinatedShutdown.addTask(CoordinatedShutdown.PhaseServiceUnbind, "unbind-http") { () =>
@@ -244,7 +247,8 @@ private[queryserver] final class CatalogCloseOwnership(
 
 private[queryserver] final class InitializedQueryService(
     val executor: QueryExecutor,
-    catalogs: CatalogRegistry)
+    catalogs: CatalogRegistry,
+    val inspector: TableInspector)
     extends AutoCloseable {
   private val open = new AtomicBoolean(true)
 

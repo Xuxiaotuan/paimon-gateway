@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { inject, onBeforeUnmount, onMounted, ref } from 'vue'
+import { routeLocationKey } from 'vue-router'
 import { ApiRequestError } from '../services/http'
 import { createMetadataClient, type GridData, type MetadataItem } from '../services/metadata'
 import {
@@ -11,6 +12,7 @@ import {
 import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
+const route = inject(routeLocationKey, null)
 const metadata = createMetadataClient(auth.authenticatedFetch)
 const queries = createQueryClient(auth.authenticatedFetch, auth.authenticatedFetchAbsolute)
 const metadataController = new AbortController()
@@ -20,6 +22,7 @@ const selectedCatalog = ref('')
 const selectedSchema = ref('')
 const sql = ref('')
 const exportFormat = ref<ExportFormat>('CSV')
+const snapshotInput = ref('')
 const metadataError = ref('')
 const submitting = ref(false)
 const currentStatus = ref('')
@@ -146,6 +149,24 @@ async function finishResult(
   notice.value = '导出文件已开始下载'
 }
 
+function generateIdempotencyKey(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  const bytes = new Uint8Array(16)
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256)
+    }
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
 async function run(intent: QueryIntent) {
   if (submitting.value || !ensureRunnable()) return
   submitting.value = true
@@ -159,16 +180,23 @@ async function run(intent: QueryIntent) {
   errorMessage.value = ''
   notice.value = ''
   preview.value = null
+  const parsedSnapshot = snapshotInput.value.trim() ? Number(snapshotInput.value.trim()) : undefined
+  if (parsedSnapshot !== undefined && (!Number.isInteger(parsedSnapshot) || parsedSnapshot < 1)) {
+    errorMessage.value = 'Snapshot ID 必须为正整数'
+    submitting.value = false
+    return
+  }
   const request: SubmitQuery = {
     intent,
     catalog: selectedCatalog.value,
     schema: selectedSchema.value,
     sql: sql.value,
     exportFormat: exportFormat.value,
+    ...(parsedSnapshot !== undefined ? { snapshot: parsedSnapshot } : {}),
   }
 
   try {
-    const queryId = await queries.submit(request, crypto.randomUUID(), controller.signal)
+    const queryId = await queries.submit(request, generateIdempotencyKey(), controller.signal)
     if (!isCurrent(generation, controller)) return
     currentQueryId.value = queryId
     currentStatus.value = 'SUBMITTED'
@@ -192,7 +220,24 @@ async function run(intent: QueryIntent) {
   }
 }
 
-onMounted(() => void loadCatalogs())
+onMounted(async () => {
+  await loadCatalogs()
+  const qCatalog = typeof route?.query?.catalog === 'string' ? route.query.catalog : ''
+  const qSchema = typeof route?.query?.schema === 'string' ? route.query.schema : ''
+  const qTable = typeof route?.query?.table === 'string' ? route.query.table : ''
+  const qSnapshot = typeof route?.query?.snapshot === 'string' ? route.query.snapshot : ''
+  if (qCatalog) {
+    selectedCatalog.value = qCatalog
+    await loadSchemas()
+    if (qSchema) selectedSchema.value = qSchema
+  }
+  if (qTable && !sql.value.trim()) {
+    sql.value = `SELECT * FROM ${qTable} LIMIT 100`
+  }
+  if (qSnapshot) {
+    snapshotInput.value = qSnapshot
+  }
+})
 onBeforeUnmount(() => {
   metadataController.abort()
   schemaController?.abort()
@@ -239,6 +284,15 @@ onBeforeUnmount(() => {
               <option value="CSV">CSV</option>
               <option value="PARQUET">PARQUET</option>
             </select>
+          </label>
+          <label>
+            <span>Snapshot ID（Time-Travel，可选）</span>
+            <input
+              v-model="snapshotInput"
+              type="text"
+              inputmode="numeric"
+              placeholder="留空读取最新快照"
+            />
           </label>
         </div>
         <p v-if="metadataError" role="alert">{{ metadataError }}</p>
@@ -328,7 +382,7 @@ onBeforeUnmount(() => {
 .context-heading p { margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: 1.5; }
 .selectors { display: grid; gap: var(--space-xs); }
 label { display: grid; gap: var(--space-2xs); color: var(--color-neutral); font-size: var(--text-sm); font-weight: 650; }
-select { width: 100%; padding-inline: var(--space-xs); }
+select, input { width: 100%; padding-inline: var(--space-xs); }
 .editor-card {
   min-width: 0;
   overflow: clip;
@@ -354,7 +408,7 @@ select { width: 100%; padding-inline: var(--space-xs); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 textarea {
   width: 100%;
-  min-height: 18rem;
+  min-height: 11.5rem;
   display: block;
   resize: vertical;
   border: 0;
@@ -363,7 +417,7 @@ textarea {
   padding: var(--space-md);
   color: var(--color-code);
   background: var(--color-graphite);
-  caret-color: var(--color-accent);
+  caret-color: var(--color-accent-on-dark);
   font: 400 0.9rem/1.7 var(--font-outlier);
   tab-size: 2;
 }
@@ -415,7 +469,7 @@ td { font-family: var(--font-outlier); }
   .page-heading > p { justify-self: end; }
   .context-heading { grid-template-columns: minmax(0, 1fr) minmax(18rem, 34rem); align-items: end; }
   .context-heading p { justify-self: end; text-align: end; }
-  .selectors { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .selectors { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .context-card, .result-card { padding: var(--space-md); }
   .query-id { width: auto; margin-inline-start: auto; }
 }

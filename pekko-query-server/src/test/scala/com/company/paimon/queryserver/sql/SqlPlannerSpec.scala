@@ -182,13 +182,10 @@ class SqlPlannerSpec extends AnyWordSpec with Matchers with OptionValues {
     "reject every documented unsupported SQL family" in {
       val unsupported = Vector(
         "select * from a join b on a.id = b.id",
-        "select count(*) from users",
-        "select * from users order by id",
         "with x as (select * from users) select * from x",
         "insert into users values (1, 'a', true)",
         "select id from a union all select id from b",
         "select distinct id from users",
-        "select id, count(*) from users group by id",
         "select * from users where id in (select id from a)",
         "select row_number() over () from users",
         "select 1")
@@ -200,16 +197,34 @@ class SqlPlannerSpec extends AnyWordSpec with Matchers with OptionValues {
       }
     }
 
-    "accept LogicalSort only for LIMIT with empty collation and a literal fetch" in {
+    "accept ORDER BY with optional LIMIT and reject OFFSET" in {
       planned("select id from users fetch next 5 rows only").limit shouldBe 5
 
-      Vector(
-        "select id from users offset 1 rows fetch next 5 rows only",
-        "select id from users order by id limit 5").foreach { sql =>
-        withClue(sql) {
-          rejected(sql).code shouldBe "UNSUPPORTED_SQL"
-        }
-      }
+      val ordered = planned("select id, name from users order by id desc limit 5")
+      ordered.limit shouldBe 5
+      ordered.orderBy.size shouldBe 1
+      ordered.orderBy.head.fieldIndex shouldBe 0
+      ordered.orderBy.head.ascending shouldBe false
+
+      val orderedUnbounded = planned("select * from users order by id")
+      orderedUnbounded.limit shouldBe 1000
+      orderedUnbounded.orderBy.size shouldBe 1
+
+      rejected("select id from users offset 1 rows fetch next 5 rows only").code shouldBe "UNSUPPORTED_SQL"
+    }
+
+    "accept COUNT(*) and GROUP BY aggregates" in {
+      val countAll = planned("select count(*) as total from users")
+      countAll.aggregate.isDefined shouldBe true
+      countAll.aggregate.get.groupBySourceIndexes shouldBe Vector.empty
+      countAll.outputFields.map(_.name) shouldBe Vector("total")
+
+      val grouped = planned("select active, count(*) as cnt, max(id) as max_id from users group by active order by cnt desc limit 10")
+      grouped.aggregate.isDefined shouldBe true
+      grouped.aggregate.get.groupBySourceIndexes shouldBe Vector(2)
+      grouped.aggregate.get.aggregates.size shouldBe 2
+      grouped.orderBy.size shouldBe 1
+      grouped.limit shouldBe 10
     }
 
     "reject computed projections that cannot be represented by source indexes" in {

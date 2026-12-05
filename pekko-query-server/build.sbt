@@ -18,6 +18,8 @@ lazy val root = (project in file("."))
       "org.apache.calcite" % "calcite-core" % "1.39.0",
       "org.apache.paimon" % "paimon-bundle" % "1.2.0",
       "org.apache.paimon" % "paimon-s3" % "1.2.0",
+      ("com.mysql" % "mysql-connector-j" % "8.2.0")
+        .exclude("com.google.protobuf", "protobuf-java"),
       ("org.apache.hadoop" % "hadoop-common" % hadoopVersion)
         .exclude("org.slf4j", "slf4j-reload4j")
         .exclude("org.slf4j", "slf4j-log4j12")
@@ -51,6 +53,7 @@ lazy val root = (project in file("."))
         val required = Vector(
           "com/company/paimon/queryserver/Main$.class",
           "org/apache/paimon/s3/S3Loader.class",
+          "com/mysql/cj/jdbc/Driver.class",
           "reference.conf",
           "org/apache/hadoop/conf/Configuration.class",
           "org/apache/hadoop/hdfs/HdfsConfiguration.class",

@@ -72,7 +72,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                                catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                               max_rows_override, execution_backend
+                               max_rows_override, execution_backend, requested_snapshot
                         FROM query_job
                         WHERE tenant_id = ? AND requester_id = ? AND intent <> 'RUNTIME_METADATA'
                         ORDER BY updated_at DESC, query_id, attempt
@@ -88,7 +88,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                                catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                               max_rows_override, execution_backend
+                               max_rows_override, execution_backend, requested_snapshot
                         FROM query_job
                         WHERE query_id = ? AND attempt = ? AND tenant_id = ? AND requester_id = ?
                           AND intent <> 'RUNTIME_METADATA'
@@ -112,7 +112,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
             List<QueryJob> claimed = jdbc.query("""
                             SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                                    catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                                   max_rows_override, execution_backend
+                                   max_rows_override, execution_backend, requested_snapshot
                             FROM query_job
                             WHERE execution_backend = ?
                               AND status IN ('SUBMITTED', 'RUNNING')
@@ -240,7 +240,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
             List<ExecutionLeaseCandidate> candidates = jdbc.query("""
                             SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                                    catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                                   max_rows_override, execution_backend, execution_owner
+                                   max_rows_override, execution_backend, requested_snapshot, execution_owner
                             FROM query_job
                             WHERE execution_backend = ?
                               AND status IN ('SUBMITTED', 'RUNNING')
@@ -303,7 +303,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT j.query_id, j.attempt, j.status, j.intent, j.requester_id, j.tenant_id,
                                j.policy_snapshot, j.catalog, j.schema_name, j.approved_sql, j.cr_name,
-                               j.created_at, j.updated_at, j.export_format, j.max_rows_override, j.execution_backend
+                               j.created_at, j.updated_at, j.export_format, j.max_rows_override, j.execution_backend, j.requested_snapshot
                         FROM query_dispatch_outbox d
                         JOIN query_job j ON j.query_id = d.query_id AND j.attempt = d.attempt
                         WHERE j.status IN ('SUBMITTED', 'RUNNING')
@@ -327,7 +327,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT j.query_id, j.attempt, j.status, j.intent, j.requester_id, j.tenant_id,
                                j.policy_snapshot, j.catalog, j.schema_name, j.approved_sql, j.cr_name,
-                               j.created_at, j.updated_at, j.export_format, j.max_rows_override, j.execution_backend
+                               j.created_at, j.updated_at, j.export_format, j.max_rows_override, j.execution_backend, j.requested_snapshot
                         FROM query_dispatch_outbox d
                         JOIN query_job j ON j.query_id = d.query_id AND j.attempt = d.attempt
                         WHERE d.dispatch_state = 'CANCEL_PENDING'
@@ -533,14 +533,14 @@ public final class JdbcQueryJobStore implements QueryJobStore {
                         INSERT INTO query_job (
                             query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                             catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                            max_rows_override, execution_backend, reconcile_after)
-                        VALUES (?, ?, ?, ?, ?, ?, CAST(? AS JSONB), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            max_rows_override, execution_backend, requested_snapshot, reconcile_after)
+                        VALUES (?, ?, ?, ?, ?, ?, CAST(? AS JSONB), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                 submitted.queryId(), submitted.attempt(), submitted.status().name(), submitted.intent(),
                 submitted.requesterId(), submitted.tenantId(), submitted.policySnapshot(), submitted.catalog(),
                 submitted.schema(), submitted.sql(), submitted.crName(), timestamp(submitted.createdAt()),
                 timestamp(submitted.updatedAt()), submitted.exportFormat(), submitted.maxRowsOverride(),
-                submitted.executionBackend().name(),
+                submitted.executionBackend().name(), submitted.requestedSnapshot(),
                 timestamp(submitted.updatedAt()));
         jdbc.update("""
                         INSERT INTO query_job_transition_event (
@@ -597,7 +597,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
                         SELECT j.query_id, j.attempt, j.status, j.intent, j.requester_id, j.tenant_id,
                                j.policy_snapshot, j.catalog, j.schema_name, j.approved_sql, j.cr_name,
                                j.created_at, j.updated_at, j.export_format, j.max_rows_override, j.execution_backend,
-                               c.submission_fingerprint_sha256
+                               j.requested_snapshot, c.submission_fingerprint_sha256
                         FROM query_submission_claim c
                         JOIN query_job j ON j.query_id = c.query_id AND j.attempt = c.attempt
                         WHERE c.tenant_id = ? AND c.idempotency_key = ?
@@ -708,7 +708,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                                catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                               max_rows_override, execution_backend
+                               max_rows_override, execution_backend, requested_snapshot
                         FROM query_job
                         WHERE query_id = ? AND attempt = ?
                         FOR UPDATE
@@ -720,7 +720,7 @@ public final class JdbcQueryJobStore implements QueryJobStore {
         return jdbc.query("""
                         SELECT query_id, attempt, status, intent, requester_id, tenant_id, policy_snapshot,
                                catalog, schema_name, approved_sql, cr_name, created_at, updated_at, export_format,
-                               max_rows_override, execution_backend
+                               max_rows_override, execution_backend, requested_snapshot
                         FROM query_job
                         WHERE query_id = ? AND attempt = ?
                 """, this::job, queryId, attempt);
@@ -753,7 +753,8 @@ public final class JdbcQueryJobStore implements QueryJobStore {
                 resultSet.getTimestamp("updated_at").toInstant(),
                 resultSet.getString("export_format"),
                 resultSet.getObject("max_rows_override", Integer.class),
-                ExecutionBackend.valueOf(resultSet.getString("execution_backend")));
+                ExecutionBackend.valueOf(resultSet.getString("execution_backend")),
+                resultSet.getObject("requested_snapshot", Long.class));
     }
 
     private static String submissionFingerprint(QueryJob job, String originalSqlSha256) {
@@ -769,6 +770,9 @@ public final class JdbcQueryJobStore implements QueryJobStore {
             update(digest, job.exportFormat());
             if (job.maxRowsOverride() != null) {
                 update(digest, Integer.toString(job.maxRowsOverride()));
+            }
+            if (job.requestedSnapshot() != null) {
+                update(digest, "snapshot:" + job.requestedSnapshot());
             }
             update(digest, originalSqlSha256);
             return java.util.HexFormat.of().formatHex(digest.digest());

@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: paimon-query-server-config
+  namespace: paimon-gateway
+data:
+  application-prod.conf: |
+    include classpath("application.conf")
+
+    paimon-query-server {
+      internal-host = "0.0.0.0"
+      internal-port = 8091
+      service-token = ${?PEKKO_QUERY_SERVICE_TOKEN}
+      max-request-bytes = 65536
+      max-rows = 1000
+      max-timeout-millis = 30000
+      max-splits = 256
+      max-parallelism = 4
+      max-active-queries = 4
+      max-result-bytes = 2097152
+      consumer-lease-enabled = true
+      e2e-read-hook {
+        enabled = false
+        confirmation = ""
+        tenant-id = ""
+        table = ""
+        row-delay-millis = 0
+        signal-directory = ""
+      }
+      catalogs.bigdata {
+        metastore = "jdbc"
+        warehouse = "s3://warehouse/paimon"
+        options {
+          uri = "jdbc:mysql://mysql.bigdata-lab.svc.cluster.local.:3306/paimon_catalog?useSSL=false&allowPublicKeyRetrieval=true"
+          "jdbc.user" = ${?PAIMON_JDBC_USER}
+          "jdbc.password" = ${?PAIMON_JDBC_PASSWORD}
+          "catalog-key" = "bigdata-lab"
+          "s3.endpoint" = "http://rustfs.bigdata-lab.svc.cluster.local.:9000"
+          "s3.access-key" = ${?RUSTFS_ACCESS_KEY}
+          "s3.secret-key" = ${?RUSTFS_SECRET_KEY}
+          "s3.path.style.access" = "true"
+        }
+      }
+    }

@@ -1,0 +1,142 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../k8s
+images:
+  - name: paimon-pekko-query-server
+    newName: 100.97.53.78:5001/xxt/paimon-pekko-query-server
+    newTag: bigdata-lab-v5
+  - name: paimon-gateway-api
+    newName: 100.97.53.78:5001/xxt/paimon-gateway-api
+    newTag: bigdata-lab-v5
+patches:
+  - target:
+      group: flink.apache.org
+      version: v1beta1
+      kind: FlinkDeployment
+      name: paimon-query-session
+    patch: |-
+      $patch: delete
+      apiVersion: flink.apache.org/v1beta1
+      kind: FlinkDeployment
+      metadata:
+        name: paimon-query-session
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: Ingress
+      name: paimon-gateway
+    patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: paimon-gateway
+  - target:
+      group: ""
+      version: v1
+      kind: PersistentVolumeClaim
+      name: paimon-warehouse
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: paimon-warehouse
+  - target:
+      group: ""
+      version: v1
+      kind: PersistentVolumeClaim
+      name: gravitino-data
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: gravitino-data
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: gravitino
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: gravitino
+  - target:
+      group: ""
+      version: v1
+      kind: Service
+      name: gravitino
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: gravitino
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: gateway-web
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: gateway-web
+  - target:
+      group: ""
+      version: v1
+      kind: Service
+      name: gateway-web
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: gateway-web
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: default-deny|gateway-web|gateway-api|pekko-query-server|gravitino|flink-runtime|postgresql
+    patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: ignored-by-target
+  - path: query-server-config-patch.yaml
+  - path: pekko-deployment-patch.yaml
+  - path: gateway-config-patch.yaml
+  - path: gateway-deployments-patch.yaml
+  - target:
+      group: ""
+      version: v1
+      kind: PersistentVolumeClaim
+      name: paimon-query-results
+    patch: |-
+      - op: replace
+        path: /spec/accessModes
+        value: [ReadWriteOnce]
+      - op: replace
+        path: /spec/resources/requests/storage
+        value: 5Gi
+      - op: add
+        path: /spec/storageClassName
+        value: longhorn
+  - target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: postgresql
+    patch: |-
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 5Gi
+      - op: add
+        path: /spec/volumeClaimTemplates/0/spec/storageClassName
+        value: longhorn

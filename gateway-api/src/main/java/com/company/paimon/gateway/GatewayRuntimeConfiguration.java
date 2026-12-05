@@ -24,6 +24,7 @@ import com.company.paimon.gateway.pekko.PekkoExecutionLeaseGuard;
 import com.company.paimon.gateway.pekko.PekkoQueryProtocol;
 import com.company.paimon.gateway.pekko.PekkoResultPublisher;
 import com.company.paimon.gateway.pekko.PekkoStatusRecovery;
+import com.company.paimon.gateway.pekko.PekkoTableInspectorClient;
 import com.company.paimon.gateway.result.ResultPathFactory;
 import com.company.paimon.gateway.result.JdbcQueryResultRepository;
 import com.company.paimon.gateway.result.QueryResultRepository;
@@ -282,6 +283,19 @@ public class GatewayRuntimeConfiguration {
             ResultPathFactory resultPaths,
             @Value("${pekko-query.max-result-bytes:2097152}") long maxResultBytes) {
         return new PekkoResultPublisher(resultPaths, maxResultBytes);
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = "pekko.enabled", havingValue = "true")
+    PekkoTableInspectorClient pekkoTableInspectorClient(
+            @Value("${pekko-query.base-url:http://localhost:8091}") URI baseUri,
+            @Value("${pekko-query.service-token:}") String serviceToken,
+            @Value("${pekko-query.timeout:30s}") Duration timeout) {
+        HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(timeout)
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+        return new PekkoTableInspectorClient(client, baseUri, serviceToken, timeout);
     }
 
     @Bean(destroyMethod = "close")

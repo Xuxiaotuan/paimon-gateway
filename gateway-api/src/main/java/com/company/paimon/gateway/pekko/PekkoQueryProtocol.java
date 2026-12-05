@@ -60,7 +60,7 @@ public final class PekkoQueryProtocol {
                 job.catalog(),
                 job.schema(),
                 job.sql(),
-                null,
+                job.requestedSnapshot(),
                 new QueryLimits(
                         job.maxRowsOverride() == null ? previewDefaultMaxRows : job.maxRowsOverride(),
                         timeoutMillis,

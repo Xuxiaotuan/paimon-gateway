@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { inject, onBeforeUnmount, onMounted, ref } from 'vue'
+import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../services/http'
 import {
   createMetadataClient,
@@ -7,6 +8,7 @@ import {
   type GridData,
   type RuntimeKind,
   type RuntimeReady,
+  type TableInspectionReport,
 } from '../services/metadata'
 import { useAuthStore } from '../stores/auth'
 
@@ -43,14 +45,16 @@ const kindLabels: Record<RuntimeKind, string> = {
 }
 
 const auth = useAuthStore()
+const router = inject(routerKey, null)
 const metadata = createMetadataClient(auth.authenticatedFetch)
 const componentController = new AbortController()
 const catalogs = ref<CatalogNode[]>([])
 const loadingCatalogs = ref(true)
 const treeError = ref('')
 const selected = ref<SelectedTable | null>(null)
-const activeKind = ref<RuntimeKind>('snapshots')
+const activeKind = ref<RuntimeKind | 'inspect'>('inspect')
 const runtime = ref<RuntimeReady | null>(null)
+const inspection = ref<TableInspectionReport | null>(null)
 const runtimeLoading = ref(false)
 const runtimeError = ref('')
 let runtimeController: AbortController | null = null
@@ -130,22 +134,28 @@ async function loadRuntime() {
   const controller = new AbortController()
   runtimeController = controller
   runtime.value = null
+  inspection.value = null
   runtimeError.value = ''
   runtimeLoading.value = true
   const table = selected.value
   const kind = activeKind.value
   try {
-    const result = await metadata.pollRuntime(
-      table.catalog,
-      table.schema,
-      table.table,
-      kind,
-      controller.signal,
-    )
-    if (generation === runtimeGeneration && !controller.signal.aborted) runtime.value = result
+    if (kind === 'inspect') {
+      const report = await metadata.inspect(table.catalog, table.schema, table.table, controller.signal)
+      if (generation === runtimeGeneration && !controller.signal.aborted) inspection.value = report
+    } else {
+      const result = await metadata.pollRuntime(
+        table.catalog,
+        table.schema,
+        table.table,
+        kind,
+        controller.signal,
+      )
+      if (generation === runtimeGeneration && !controller.signal.aborted) runtime.value = result
+    }
   } catch (error) {
     if (generation === runtimeGeneration && !controller.signal.aborted) {
-      runtimeError.value = visibleError(error, '运行态元数据加载失败')
+      runtimeError.value = visibleError(error, kind === 'inspect' ? '表存储体检加载失败' : '运行态元数据加载失败')
     }
   } finally {
     if (generation === runtimeGeneration) runtimeLoading.value = false
@@ -154,14 +164,34 @@ async function loadRuntime() {
 
 function selectTable(catalog: CatalogNode, schema: SchemaNode, table: TableNode) {
   selected.value = { catalog: catalog.name, schema: schema.name, table: table.name }
-  activeKind.value = 'snapshots'
+  activeKind.value = 'inspect'
   void loadRuntime()
 }
 
-function selectKind(kind: RuntimeKind) {
+function selectKind(kind: RuntimeKind | 'inspect') {
   if (activeKind.value === kind) return
   activeKind.value = kind
   void loadRuntime()
+}
+
+function openTimeTravel(snapshotId: number) {
+  if (!selected.value) return
+  void router?.push({
+    name: 'sql',
+    query: {
+      catalog: selected.value.catalog,
+      schema: selected.value.schema,
+      table: selected.value.table,
+      snapshot: String(snapshotId),
+    },
+  })
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
 }
 
 function cellText(value: unknown): string {
@@ -260,6 +290,15 @@ onBeforeUnmount(() => {
         <template v-if="selected">
           <div class="runtime-tabs" role="tablist" aria-label="运行态元数据类型">
             <button
+              type="button"
+              role="tab"
+              :aria-selected="activeKind === 'inspect'"
+              :class="{ active: activeKind === 'inspect' }"
+              @click="selectKind('inspect')"
+            >
+              存储体检（Pekko 原生）
+            </button>
+            <button
               v-for="kind in RUNTIME_KINDS"
               :key="kind"
               type="button"
@@ -273,6 +312,61 @@ onBeforeUnmount(() => {
           </div>
           <p v-if="runtimeLoading" class="runtime-state" aria-live="polite">正在加载运行态元数据…</p>
           <p v-if="runtimeError" role="alert">{{ runtimeError }}</p>
+          <div v-if="inspection" class="inspection-panel">
+            <div class="inspection-summary">
+              <div class="inspect-card">
+                <small>健康状态</small>
+                <strong>{{ inspection.healthStatus }}</strong>
+              </div>
+              <div class="inspect-card">
+                <small>最新快照 / 快照总数</small>
+                <strong>{{ inspection.latestSnapshotId ?? '-' }} / {{ inspection.snapshotCount }}</strong>
+              </div>
+              <div class="inspect-card">
+                <small>未合并 L0 / 总文件数</small>
+                <strong>{{ inspection.l0FileCount }} / {{ inspection.totalFileCount }} ({{ formatBytes(inspection.totalSizeBytes) }})</strong>
+              </div>
+              <div class="inspect-card">
+                <small>Deletion Vectors / 直读 Split</small>
+                <strong>{{ inspection.deletionVectorsEnabled ? '已开启' : '未开启' }} (DV {{ inspection.dvBoundFileCount }} · Raw {{ inspection.rawConvertibleSplits }}/{{ inspection.totalSplits }})</strong>
+              </div>
+            </div>
+            <ul class="inspect-hints">
+              <li v-for="(hint, idx) in inspection.healthHints" :key="idx">{{ hint }}</li>
+            </ul>
+            <div class="result-meta">
+              <span>MergeEngine：{{ inspection.mergeEngine }}</span>
+              <span>Changelog：{{ inspection.changelogProducer }}</span>
+              <span>Tags：{{ inspection.tags.length }}</span>
+              <span>Consumers：{{ inspection.consumers.length }}</span>
+            </div>
+            <div v-if="inspection.recentSnapshots.length > 0" class="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Snapshot ID</th>
+                    <th scope="col">提交类型</th>
+                    <th scope="col">提交时间</th>
+                    <th scope="col">总行数 / 增量</th>
+                    <th scope="col">Time-Travel</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="snap in inspection.recentSnapshots" :key="snap.snapshotId">
+                    <td>{{ snap.snapshotId }}</td>
+                    <td>{{ snap.commitKind }}</td>
+                    <td>{{ new Date(snap.commitTimeMillis).toLocaleString() }}</td>
+                    <td>{{ snap.totalRecordCount ?? '-' }} / {{ snap.deltaRecordCount ?? '-' }}</td>
+                    <td>
+                      <button type="button" class="tt-btn" @click="openTimeTravel(snap.snapshotId)">
+                        按此快照预览
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
           <div v-if="runtime" class="runtime-result">
             <div class="result-meta">
               <span v-if="runtime.data.truncated" class="badge">结果已截断</span>
@@ -330,6 +424,44 @@ ul ul { padding-inline-start: var(--space-sm); }
 .result-meta { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2xs) var(--space-sm); margin-block-end: var(--space-xs); color: var(--color-muted); font-size: var(--text-xs); }
 .badge { border-radius: var(--radius-pill); padding: var(--space-3xs) var(--space-2xs); color: var(--color-warning); background: var(--color-warning-soft); font-weight: 650; }
 .table-scroll { max-width: 100%; overflow: auto; border: var(--rule-hair) solid var(--color-rule); border-radius: var(--radius-input); }
+.inspection-panel { display: grid; gap: var(--space-md); }
+.inspection-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(11.5rem, 1fr)); gap: var(--space-sm); }
+.inspect-card {
+  border: var(--rule-hair) solid var(--color-rule);
+  border-top: 3px solid var(--color-accent);
+  border-radius: var(--radius-input);
+  padding: var(--space-sm);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+  display: grid;
+  gap: var(--space-3xs);
+}
+.inspect-card small { color: var(--color-muted); font-size: var(--text-xs); font-weight: 500; }
+.inspect-card strong { font-size: var(--text-md); color: var(--color-ink); font-family: var(--font-outlier); }
+.inspect-hints {
+  display: grid;
+  gap: var(--space-3xs);
+  padding: var(--space-sm);
+  border-radius: var(--radius-input);
+  border-inline-start: 3px solid var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-ink-2);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+.tt-btn {
+  min-height: 2rem;
+  border: var(--rule-hair) solid var(--color-accent);
+  border-radius: var(--radius-pill);
+  padding: 0.25rem 0.75rem;
+  color: var(--color-accent);
+  background: var(--color-accent-soft);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--dur-micro), color var(--dur-micro);
+}
+.tt-btn:hover { background: var(--color-accent); color: var(--color-accent-ink); }
 table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
 th, td { min-width: 8rem; border-block-end: var(--rule-hair) solid var(--color-rule); padding: var(--space-xs); text-align: start; vertical-align: top; }
 th { color: var(--color-muted); background: var(--color-paper-2); font: 650 var(--text-xs)/1.4 var(--font-body); }

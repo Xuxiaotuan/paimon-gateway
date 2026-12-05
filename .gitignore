@@ -1,4 +1,5 @@
 # Maven build outputs
+.omc/
 target/
 
 # Frontend build outputs and dependencies

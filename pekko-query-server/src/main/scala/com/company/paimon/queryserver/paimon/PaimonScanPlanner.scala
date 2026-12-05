@@ -7,10 +7,24 @@ import org.apache.paimon.table.Table
 import org.apache.paimon.table.source.ReadBuilder
 
 import java.io.{FileNotFoundException, IOException, UncheckedIOException}
+import java.util.{Collections, LinkedHashMap => JLinkedHashMap, Map => JMap}
+import org.apache.paimon.table.source.Split
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 final class PaimonScanPlanner(registry: CatalogRegistry, serverMaxSplits: Int) {
+  private case class SplitCacheKey(
+      catalog: String,
+      database: String,
+      table: String,
+      snapshotId: Long,
+      pushdown: Option[String],
+      limit: Option[Int])
+
+  private val splitPlanCache: JMap[SplitCacheKey, Vector[Split]] =
+    Collections.synchronizedMap(new JLinkedHashMap[SplitCacheKey, Vector[Split]](128, 0.75f, true) {
+      override def removeEldestEntry(eldest: JMap.Entry[SplitCacheKey, Vector[Split]]): Boolean = size() > 128
+    })
   def plan(
       query: PhysicalQuery,
       compiledPredicate: Option[CompiledPredicate],
@@ -132,11 +146,25 @@ final class PaimonScanPlanner(registry: CatalogRegistry, serverMaxSplits: Int) {
         "scan.snapshot-id" -> snapshotId.toString).asJava)
       var readBuilder: ReadBuilder = pinnedTable.newReadBuilder().withProjection(query.requiredSourceFields.toArray)
       pushdown.foreach(predicate => readBuilder = readBuilder.withFilter(predicate))
-      if (compiledPredicate.isEmpty && query.orderBy.isEmpty && query.aggregate.isEmpty) {
-        readBuilder = readBuilder.withLimit(query.limit + 1)
-      }
+      val pushdownLimit =
+        if (compiledPredicate.isEmpty && query.orderBy.isEmpty && query.aggregate.isEmpty) {
+          val lim = query.limit + 1
+          readBuilder = readBuilder.withLimit(lim)
+          Some(lim)
+        } else None
       val readType = readBuilder.readType()
-      val splits = readBuilder.newScan().plan().splits().asScala.toVector
+      val cacheKey = SplitCacheKey(
+        query.table.catalog,
+        query.table.database,
+        query.table.table,
+        snapshotId,
+        pushdown.map(_.toString),
+        pushdownLimit)
+      val splits = Option(splitPlanCache.get(cacheKey)).getOrElse {
+        val plannedSplits = readBuilder.newScan().plan().splits().asScala.toVector
+        splitPlanCache.put(cacheKey, plannedSplits)
+        plannedSplits
+      }
       if (splits.size > splitCap) {
         Left(EngineError.scanLimitExceeded("The planned split count exceeds the configured cap"))
       } else Right(PlannedScan(

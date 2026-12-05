@@ -281,8 +281,9 @@ public class GatewayRuntimeConfiguration {
     @ConditionalOnProperty(name = "pekko.enabled", havingValue = "true")
     PekkoResultPublisher pekkoResultPublisher(
             ResultPathFactory resultPaths,
+            com.company.paimon.gateway.result.PreviewResultCache previewCache,
             @Value("${pekko-query.max-result-bytes:2097152}") long maxResultBytes) {
-        return new PekkoResultPublisher(resultPaths, maxResultBytes);
+        return new PekkoResultPublisher(resultPaths, maxResultBytes, previewCache);
     }
 
     @Bean

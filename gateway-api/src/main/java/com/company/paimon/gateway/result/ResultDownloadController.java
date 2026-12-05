@@ -1,6 +1,9 @@
 package com.company.paimon.gateway.result;
 
 import com.company.paimon.gateway.audit.QueryAuditService;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
@@ -24,10 +27,22 @@ public final class ResultDownloadController {
 
     private final ResultAccessService results;
     private final QueryAuditService audit;
+    private final PreviewResultCache previewCache;
 
     public ResultDownloadController(ResultAccessService results, QueryAuditService audit) {
         this.results = Objects.requireNonNull(results, "results");
         this.audit = Objects.requireNonNull(audit, "audit");
+        this.previewCache = null;
+    }
+
+    @Autowired
+    public ResultDownloadController(
+            ResultAccessService results,
+            QueryAuditService audit,
+            ObjectProvider<PreviewResultCache> previewCache) {
+        this.results = Objects.requireNonNull(results, "results");
+        this.audit = Objects.requireNonNull(audit, "audit");
+        this.previewCache = previewCache == null ? null : previewCache.getIfAvailable();
     }
 
     @GetMapping("/download")
@@ -36,7 +51,14 @@ public final class ResultDownloadController {
             ResultAccessService.ValidatedDownload download = results.download(
                     URI.create("http://gateway.invalid/api/query-results/download?token=" + token));
             Path output = download.output();
-            Resource resource = new AuditedDownloadResource(download, audit);
+            byte[] cached = previewCache == null ? null : previewCache.get(output);
+            Resource resource;
+            if (cached != null) {
+                audit.recordDownload(download, QueryAuditService.DownloadOutcome.SUCCESS);
+                resource = new ByteArrayResource(cached);
+            } else {
+                resource = new AuditedDownloadResource(download, audit);
+            }
             return ResponseEntity.ok()
                     .contentType(contentType(output))
                     .header(HttpHeaders.CONTENT_DISPOSITION,

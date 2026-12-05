@@ -15,8 +15,8 @@ data:
       max-rows = 1000
       max-timeout-millis = 30000
       max-splits = 256
-      max-parallelism = 4
-      max-active-queries = 4
+      max-parallelism = 8
+      max-active-queries = 8
       max-result-bytes = 2097152
       consumer-lease-enabled = true
       e2e-read-hook {
@@ -39,6 +39,8 @@ data:
           "s3.access-key" = ${?RUSTFS_ACCESS_KEY}
           "s3.secret-key" = ${?RUSTFS_SECRET_KEY}
           "s3.path.style.access" = "true"
+          "fs.s3a.connection.maximum" = "64"
+          "cache-enabled" = "true"
         }
       }
     }

@@ -1,6 +1,7 @@
 package com.company.paimon.gateway.pekko;
 
 import com.company.paimon.gateway.job.QueryJob;
+import com.company.paimon.gateway.result.PreviewResultCache;
 import com.company.paimon.gateway.result.ResultPathFactory;
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonParser;
@@ -48,17 +49,31 @@ public final class PekkoResultPublisher {
     private final long maxResultBytes;
     private final Strategy strategy;
     private final RaceHook raceHook;
+    private final PreviewResultCache previewCache;
 
     public PekkoResultPublisher(ResultPathFactory resultPaths, long maxResultBytes) {
-        this(resultPaths, maxResultBytes, Strategy.AUTO, NO_RACE);
+        this(resultPaths, maxResultBytes, Strategy.AUTO, NO_RACE, null);
+    }
+
+    public PekkoResultPublisher(ResultPathFactory resultPaths, long maxResultBytes, PreviewResultCache previewCache) {
+        this(resultPaths, maxResultBytes, Strategy.AUTO, NO_RACE, previewCache);
     }
 
     PekkoResultPublisher(ResultPathFactory resultPaths, long maxResultBytes, RaceHook raceHook) {
-        this(resultPaths, maxResultBytes, Strategy.AUTO, raceHook);
+        this(resultPaths, maxResultBytes, Strategy.AUTO, raceHook, null);
     }
 
     PekkoResultPublisher(
             ResultPathFactory resultPaths, long maxResultBytes, Strategy strategy, RaceHook raceHook) {
+        this(resultPaths, maxResultBytes, strategy, raceHook, null);
+    }
+
+    PekkoResultPublisher(
+            ResultPathFactory resultPaths,
+            long maxResultBytes,
+            Strategy strategy,
+            RaceHook raceHook,
+            PreviewResultCache previewCache) {
         this.resultPaths = Objects.requireNonNull(resultPaths, "resultPaths");
         if (maxResultBytes <= 0) {
             throw new IllegalArgumentException("maxResultBytes must be positive");
@@ -66,6 +81,7 @@ public final class PekkoResultPublisher {
         this.maxResultBytes = maxResultBytes;
         this.strategy = Objects.requireNonNull(strategy, "strategy");
         this.raceHook = Objects.requireNonNull(raceHook, "raceHook");
+        this.previewCache = previewCache;
     }
 
     public URI publish(QueryJob job, String resultPrefix, InputStream input, BooleanSupplier cancelled) {
@@ -112,7 +128,18 @@ public final class PekkoResultPublisher {
             opened.validateOwned(publishedEntry);
             published = true;
             publishedEntry = null;
-            return validated.directory().resolve(RESULT_NAME).toUri();
+            Path publishedPath = validated.directory().resolve(RESULT_NAME);
+            if (previewCache != null) {
+                try {
+                    long size = Files.size(publishedPath);
+                    if (size > 0 && size <= PreviewResultCache.MAX_ENTRY_BYTES) {
+                        previewCache.put(publishedPath, Files.readAllBytes(publishedPath));
+                    }
+                } catch (IOException ignored) {
+                    // fall back to disk on download
+                }
+            }
+            return publishedPath.toUri();
         } catch (PublicationCancelledException failure) {
             throw failure;
         } catch (ResultTooLargeException failure) {

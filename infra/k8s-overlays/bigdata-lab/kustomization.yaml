@@ -5,10 +5,10 @@ resources:
 images:
   - name: paimon-pekko-query-server
     newName: 100.97.53.78:5001/xxt/paimon-pekko-query-server
-    newTag: bigdata-lab-v5
+    newTag: bigdata-lab-v8
   - name: paimon-gateway-api
     newName: 100.97.53.78:5001/xxt/paimon-gateway-api
-    newTag: bigdata-lab-v7
+    newTag: bigdata-lab-v8
 patches:
   - target:
       group: flink.apache.org
